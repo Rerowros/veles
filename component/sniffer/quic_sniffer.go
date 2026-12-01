@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -159,6 +160,15 @@ type quicPacketSender struct {
 	done chan struct{}
 
 	closed bool
+}
+
+func (q *quicPacketSender) RestoreReadFromAddrPort(addrPort netip.AddrPort) netip.Addr {
+	if portAware, ok := q.PacketSender.(interface {
+		RestoreReadFromAddrPort(netip.AddrPort) netip.Addr
+	}); ok {
+		return portAware.RestoreReadFromAddrPort(addrPort)
+	}
+	return q.PacketSender.RestoreReadFrom(addrPort.Addr())
 }
 
 // Send will send PacketAdapter nonblocking

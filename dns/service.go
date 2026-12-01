@@ -25,14 +25,40 @@ func (s *Service) ServeMsg(ctx context.Context, msg *D.Msg) (*D.Msg, error) {
 	}
 
 	// echo back EDNS0: if the client asked with an OPT, reply with our own OPT.
-	// OPT is a per-hop pseudo-record (RFC 6891), so we generate it here instead of
-	// caching/forwarding the upstream one. Doing it at this convergence point covers
-	// both the listening DNS server (ServeDNS) and the TUN hijack relay path.
+	// OPT is a per-hop pseudo-record (RFC 6891), so we strip any upstream OPT
+	// (including RFC 8467 padding) and generate our own here instead of forwarding
+	// it. Doing it at this convergence point covers both the listening DNS server
+	// (ServeDNS) and the TUN hijack relay path.
 	// 1232 is the fragmentation-safe UDP payload size recommended by
 	// https://dnsflagday.net/2020/ : the IPv6 minimum MTU (1280) minus
 	// the IPv6 and UDP header sizes (40 + 8).
-	if reqOpt := msg.IsEdns0(); reqOpt != nil && r != nil && r.IsEdns0() == nil {
-		r.SetEdns0(1232, reqOpt.Do())
+	if r != nil {
+		reqOpt := msg.IsEdns0()
+		copied := false
+		if r.IsEdns0() != nil {
+			r = r.Copy()
+			copied = true
+			extra := r.Extra[:0]
+			for _, rr := range r.Extra {
+				if rr.Header().Rrtype != D.TypeOPT {
+					extra = append(extra, rr)
+				}
+			}
+			r.Extra = extra
+		}
+		if reqOpt != nil {
+			if !copied {
+				r = r.Copy()
+			}
+			r.SetEdns0(1232, reqOpt.Do())
+		} else if r.Rcode > 15 {
+			// Extended RCODEs (>= 16) require an OPT record to pack on the wire (RFC 6891).
+			// A non-EDNS client cannot receive OPT, so map unrepresentable extended codes to SERVFAIL.
+			if !copied {
+				r = r.Copy()
+			}
+			r.Rcode = D.RcodeServerFailure
+		}
 	}
 
 	return r, nil

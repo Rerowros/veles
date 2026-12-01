@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	neturl "net/url"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/constant/features"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/log"
 
@@ -34,6 +37,12 @@ type GroupBase struct {
 	testTimeout       int
 	maxFailedTimes    int
 	emptyFallback     C.Proxy
+	transferURL       string
+	transferState     string
+	transferExpected  utils.IntRanges[uint16]
+	transferTimeout   time.Duration
+	transferMinBytes  int64
+	transferStall     time.Duration
 
 	// for GetProxies
 	getProxiesMutex  sync.Mutex
@@ -51,8 +60,14 @@ type GroupBaseOption struct {
 	ExcludeType    string
 	TestTimeout    int
 	MaxFailedTimes int
-	EmptyFallback  C.Proxy
-	Providers      []P.ProxyProvider
+	EmptyFallback    C.Proxy
+	Providers        []P.ProxyProvider
+	TransferURL      string
+	TransferState    string
+	TransferExpected utils.IntRanges[uint16]
+	TransferTimeout  time.Duration
+	TransferMinBytes int64
+	TransferStall    time.Duration
 }
 
 func NewGroupBase(opt GroupBaseOption) *GroupBase {
@@ -89,6 +104,12 @@ func NewGroupBase(opt GroupBaseOption) *GroupBase {
 		testTimeout:       opt.TestTimeout,
 		maxFailedTimes:    opt.MaxFailedTimes,
 		emptyFallback:     opt.EmptyFallback,
+		transferURL:       opt.TransferURL,
+		transferState:     opt.TransferState,
+		transferExpected:  opt.TransferExpected,
+		transferTimeout:   opt.TransferTimeout,
+		transferMinBytes:  opt.TransferMinBytes,
+		transferStall:     opt.TransferStall,
 	}
 
 	if gb.testTimeout == 0 {
@@ -234,23 +255,79 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	return proxies
 }
 
+func (gb *GroupBase) testProxy(ctx context.Context, proxy C.Proxy, url string, expectedStatus utils.IntRanges[uint16], expectedMatches bool) (uint16, error) {
+	if gb.transferMinBytes > 0 && url == gb.transferURL {
+		canUpdate := expectedMatches && ctx.Err() == nil
+		if canUpdate {
+			if dl, ok := ctx.Deadline(); ok && gb.transferTimeout > 0 && time.Until(dl) < gb.transferTimeout {
+				canUpdate = false
+			}
+		}
+		probeCtx := ctx
+		var cancel context.CancelFunc
+		if gb.transferTimeout > 0 {
+			probeCtx, cancel = context.WithTimeout(ctx, gb.transferTimeout)
+			defer cancel()
+		}
+		if canUpdate {
+			if tester, ok := proxy.(interface {
+				TransferTest(context.Context, string, string, utils.IntRanges[uint16], int64, time.Duration) (adapter.TransferResult, error)
+			}); ok {
+				res, err := tester.TransferTest(probeCtx, url, gb.transferState, expectedStatus, gb.transferMinBytes, gb.transferStall)
+				return res.Delay, err
+			}
+		}
+		target, err := neturl.Parse(url)
+		if err != nil || target.Scheme != "https" || target.Hostname() == "" {
+			return 0, fmt.Errorf("transfer URL must be an absolute https URL")
+		}
+		res, err := adapter.ProxyTransfer(probeCtx, proxy, target, expectedStatus, gb.transferMinBytes, gb.transferMinBytes, gb.transferStall)
+		return res.Delay, err
+	}
+	return proxy.URLTest(ctx, url, expectedStatus)
+}
+
 func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (map[string]uint16, error) {
 	var wg sync.WaitGroup
 	var lock sync.Mutex
 	mp := map[string]uint16{}
 	proxies := gb.GetProxies(false)
+	var sem chan struct{}
+	effectiveExpected := expectedStatus
+	expectedMatches := false
+	if gb.transferMinBytes > 0 && url == gb.transferURL {
+		limit := 10
+		if features.WithLowMemory {
+			limit = 4
+		}
+		sem = make(chan struct{}, limit)
+		if len(effectiveExpected) == 0 {
+			effectiveExpected = gb.transferExpected
+			expectedMatches = true
+		} else {
+			expectedMatches = effectiveExpected.String() == gb.transferExpected.String() ||
+				(len(gb.transferExpected) == 0 && effectiveExpected.String() == "0-65535")
+		}
+	}
 	for _, proxy := range proxies {
 		proxy := proxy
 		wg.Add(1)
 		go func() {
-			delay, err := proxy.URLTest(ctx, url, expectedStatus)
+			defer wg.Done()
+			if sem != nil {
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+			}
+			delay, err := gb.testProxy(ctx, proxy, url, effectiveExpected, expectedMatches)
 			if err == nil {
 				lock.Lock()
 				mp[proxy.Name()] = delay
 				lock.Unlock()
 			}
-
-			wg.Done()
 		}()
 	}
 	wg.Wait()
@@ -278,33 +355,37 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 		}
 
 		gb.failedTestMux.Lock()
-		defer gb.failedTestMux.Unlock()
-
 		gb.failedTimes++
+		trigger := false
 		if gb.failedTimes == 1 {
 			log.Debugln("ProxyGroup: %s first failed", gb.Name())
 			gb.failedTime = time.Now()
 		} else {
 			if time.Since(gb.failedTime) > time.Duration(gb.testTimeout)*time.Millisecond {
 				gb.failedTimes = 0
+				gb.failedTestMux.Unlock()
 				return
 			}
 
 			log.Debugln("ProxyGroup: %s failed count: %d", gb.Name(), gb.failedTimes)
 			if gb.failedTimes >= gb.maxFailedTimes {
 				log.Warnln("because %s failed multiple times, activate health check", gb.Name())
-				fn()
+				trigger = true
 			}
+		}
+		gb.failedTestMux.Unlock()
+
+		if trigger {
+			fn()
 		}
 	}()
 }
 
 func (gb *GroupBase) healthCheck() {
-	if gb.failedTesting.Load() {
+	if !gb.failedTesting.CompareAndSwap(false, true) {
 		return
 	}
 
-	gb.failedTesting.Store(true)
 	wg := sync.WaitGroup{}
 	for _, proxyProvider := range gb.providers {
 		wg.Add(1)
@@ -316,12 +397,16 @@ func (gb *GroupBase) healthCheck() {
 	}
 
 	wg.Wait()
-	gb.failedTesting.Store(false)
+	gb.failedTestMux.Lock()
 	gb.failedTimes = 0
+	gb.failedTestMux.Unlock()
+	gb.failedTesting.Store(false)
 }
 
 func (gb *GroupBase) onDialSuccess() {
 	if !gb.failedTesting.Load() {
+		gb.failedTestMux.Lock()
 		gb.failedTimes = 0
+		gb.failedTestMux.Unlock()
 	}
 }

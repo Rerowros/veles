@@ -62,6 +62,9 @@ type Hysteria2Option struct {
 	BBRProfile        string     `proxy:"bbr-profile,omitempty"`
 	UdpMTU            int        `proxy:"udp-mtu,omitempty"`
 	HandshakeTimeout  int        `proxy:"handshake-timeout,omitempty"`
+	// EnableSessionResumption keeps TLS session tickets for subsequent QUIC
+	// connections of this outbound. It is opt-in to preserve the old default.
+	EnableSessionResumption bool `proxy:"enable-session-resumption,omitempty"`
 
 	RealmOpts Hysteria2RealmOption `proxy:"realm-opts,omitempty"`
 
@@ -187,6 +190,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 	}
 
 	tlsClientConfig := tlsConfig
+	tlsClientConfig.ClientSessionCache = newQUICSessionCache(option.EnableSessionResumption)
 	echConfig, err := option.ECHOpts.Parse()
 	if err != nil {
 		return nil, err
@@ -232,7 +236,11 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 				// (hysteria2 has no option for it).
 				cfg.KeepAlivePeriod = 0
 			}
-			return common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
+			pc, quicConn, err := common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
+			if err == nil && option.EnableSessionResumption {
+				logQUICResumption(outbound.Name(), quicConn)
+			}
+			return pc, quicConn, err
 		}),
 		SetBBRCongestion: func(quicConn *quic.Conn) {
 			common.SetCongestionController(quicConn, "bbr", option.CWND, option.BBRProfile)

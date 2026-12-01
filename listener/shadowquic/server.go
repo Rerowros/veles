@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
@@ -29,7 +30,7 @@ import (
 const ServerMaxIncomingStreams = (1 << 32) - 1
 
 type Listener struct {
-	closed       bool
+	closed       atomic.Bool
 	config       LC.ShadowQuicServer
 	udpListeners []net.PacketConn
 	servers      []*shadowquic.Server
@@ -187,7 +188,7 @@ func New(config LC.ShadowQuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, 
 
 		go func() {
 			err := server.Serve()
-			if err != nil && !sl.closed {
+			if err != nil && !sl.closed.Load() {
 				log.Warnln("ShadowQuic server closed: %s", err)
 			}
 		}()
@@ -210,7 +211,7 @@ func defaultJLSServerName(upstreamAddr string) string {
 }
 
 func (l *Listener) Close() error {
-	l.closed = true
+	l.closed.Store(true)
 	var retErr error
 	for _, server := range l.servers {
 		if err := server.Close(); err != nil {

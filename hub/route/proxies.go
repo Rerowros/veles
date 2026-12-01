@@ -6,10 +6,12 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
 
 	"github.com/metacubex/chi"
@@ -29,6 +31,7 @@ func proxyRouter() http.Handler {
 		r.Use(parseProxyName, findProxyByName)
 		r.Get("/", getProxy)
 		r.Get("/delay", getProxyDelay)
+		r.Get("/transfer", getProxyTransfer)
 		r.Put("/", updateProxy)
 		r.Delete("/", unfixedProxy)
 	})
@@ -120,6 +123,8 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	detail := query.Get("detail") == "1"
+
 	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))
@@ -127,14 +132,30 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 
 	delay, err := proxy.URLTest(ctx, url, expectedStatus)
 	if ctx.Err() != nil {
+		message := fmt.Sprintf("delay test timed out after %d ms", timeout)
+		if err != nil {
+			message += ": " + probeFailureReason(err)
+		}
+		log.Debugln("Delay test for %s failed: %s", proxy.Name(), message)
 		render.Status(r, http.StatusGatewayTimeout)
-		render.JSON(w, r, ErrRequestTimeout)
+		if detail {
+			render.JSON(w, r, newError(message))
+		} else {
+			render.JSON(w, r, ErrRequestTimeout)
+		}
 		return
 	}
 
 	if err != nil || delay == 0 {
+		message := "delay test returned zero latency"
+		if err != nil {
+			message = probeFailureReason(err)
+		}
+		log.Debugln("Delay test for %s failed: %s", proxy.Name(), message)
 		render.Status(r, http.StatusServiceUnavailable)
-		if err != nil && delay != 0 {
+		if detail {
+			render.JSON(w, r, newError(message))
+		} else if err != nil && delay != 0 {
 			render.JSON(w, r, err)
 		} else {
 			render.JSON(w, r, newError("An error occurred in the delay test"))
@@ -145,6 +166,12 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 	render.JSON(w, r, render.M{
 		"delay": delay,
 	})
+}
+
+// HTTP client errors (including nested url.Error or malformed redirect Location
+// headers) may embed request or target URLs containing credentials/tokens.
+func probeFailureReason(err error) string {
+	return adapter.RedactErrorURLs(err)
 }
 
 func unfixedProxy(w http.ResponseWriter, r *http.Request) {

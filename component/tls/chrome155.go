@@ -83,6 +83,43 @@ func chrome155TrustAnchorsData() []byte {
 	return data
 }
 
+// shuffleChromeTLSExtensionsUniform permutes only the movable TLS extensions
+// using Fisher-Yates over movable indices with math/rand/v2 (256-bit ChaCha8),
+// avoiding both the upstream skip-swap bias and math/rand v1 31-bit seed truncation.
+// GREASE, padding, and pre_shared_key extensions remain at their template positions.
+func shuffleChromeTLSExtensionsUniform(exts []utls.TLSExtension) []utls.TLSExtension {
+	movable := make([]int, 0, len(exts))
+	for idx, ext := range exts {
+		switch ext.(type) {
+		case *utls.UtlsGREASEExtension, *utls.UtlsPaddingExtension, utls.PreSharedKeyExtension:
+			continue
+		default:
+			movable = append(movable, idx)
+		}
+	}
+	randv2.Shuffle(len(movable), func(i, j int) {
+		exts[movable[i]], exts[movable[j]] = exts[movable[j]], exts[movable[i]]
+	})
+	return exts
+}
+
+func isUpstreamBiasedShuffleProfile(id UClientHelloID) bool {
+	switch id {
+	case utls.HelloChrome_106_Shuffle,
+		utls.HelloChrome_112_PSK_Shuf,
+		utls.HelloChrome_114_Padding_PSK_Shuf,
+		utls.HelloChrome_115_PQ,
+		utls.HelloChrome_115_PQ_PSK,
+		utls.HelloChrome_120,
+		utls.HelloChrome_120_PQ,
+		utls.HelloChrome_131,
+		utls.HelloChrome_133:
+		return true
+	default:
+		return false
+	}
+}
+
 // chrome155Spec returns a fresh spec: utls mutates it per connection.
 func chrome155Spec() utls.ClientHelloSpec {
 	// The utls in use replaces GREASE placeholders in cipher suites, groups,
@@ -110,7 +147,7 @@ func chrome155Spec() utls.ClientHelloSpec {
 			utls.TLS_RSA_WITH_AES_256_CBC_SHA,
 		},
 		CompressionMethods: []byte{0x00},
-		Extensions: utls.ShuffleChromeTLSExtensions([]utls.TLSExtension{
+		Extensions: shuffleChromeTLSExtensionsUniform([]utls.TLSExtension{
 			&utls.UtlsGREASEExtension{},
 			&utls.SNIExtension{},
 			&utls.ExtendedMasterSecretExtension{},
@@ -164,42 +201,71 @@ func chrome155Spec() utls.ClientHelloSpec {
 }
 
 // fingerprintSpec is utls.UTLSIdToSpec that also knows the profiles defined in
-// this package.
+// this package and re-shuffles upstream biased Chrome profiles uniformly.
 func fingerprintSpec(id UClientHelloID) (utls.ClientHelloSpec, error) {
 	if id == HelloChrome155 {
 		return chrome155Spec(), nil
 	}
-	return utls.UTLSIdToSpec(id)
+	if id == HelloFirefox156 || id == HelloFirefox160 {
+		spec, err := firefox160Spec()
+		if err != nil {
+			return utls.ClientHelloSpec{}, err
+		}
+		return *spec, nil
+	}
+	spec, err := utls.UTLSIdToSpec(id)
+	if err == nil && isUpstreamBiasedShuffleProfile(id) {
+		shuffleChromeTLSExtensionsUniform(spec.Extensions)
+	}
+	return spec, err
+}
+
+func specHasPSKExtension(exts []utls.TLSExtension) bool {
+	for _, ext := range exts {
+		if _, ok := ext.(utls.PreSharedKeyExtension); ok {
+			return true
+		}
+		if g, ok := ext.(*utls.GenericExtension); ok && g.Id == 41 {
+			return true
+		}
+	}
+	return false
 }
 
 // uClient is utls.UClient that also knows the profiles defined in this
 // package. Every utls client in the core must be created through it (or
 // through UClient): utls.UClient fails to build a hello for HelloChrome155.
 func uClient(c net.Conn, config *utls.Config, fingerprint UClientHelloID) *UConn {
-	if fingerprint == HelloChrome155 {
-		customConfig := config
-		if config != nil && config.ClientSessionCache != nil && !config.SessionTicketsDisabled && !config.PreferSkipResumptionOnNilExtension {
-			// The spec has no pre_shared_key extension (neither has Chrome's
-			// first hello), and utls panics in BuildHandshakeState when a
-			// HelloCustom client finds a cached TLS 1.3 session for it. The
-			// built-in profiles skip resumption in that case; do the same. A
-			// copy, so the caller's config is left as it was.
-			customConfig = config.Clone()
-			customConfig.PreferSkipResumptionOnNilExtension = true
-		}
-		uConn := utls.UClient(c, customConfig, utls.HelloCustom)
-		spec := chrome155Spec()
-		if err := uConn.ApplyPreset(&spec); err == nil {
-			return uConn
+	if fingerprint == HelloChrome155 || fingerprint == HelloFirefox156 || fingerprint == HelloFirefox160 || isUpstreamBiasedShuffleProfile(fingerprint) {
+		spec, specErr := fingerprintSpec(fingerprint)
+		if specErr == nil {
+			customConfig := config
+			if config != nil && config.ClientSessionCache != nil && !config.SessionTicketsDisabled && !config.PreferSkipResumptionOnNilExtension && !specHasPSKExtension(spec.Extensions) {
+				// The spec has no pre_shared_key extension (neither has Chrome's
+				// first hello), and utls panics in BuildHandshakeState when a
+				// HelloCustom client finds a cached TLS 1.3 session for it. The
+				// built-in profiles skip resumption in that case; do the same. A
+				// copy, so the caller's config is left as it was.
+				customConfig = config.Clone()
+				customConfig.PreferSkipResumptionOnNilExtension = true
+			}
+			uConn := utls.UClient(c, customConfig, utls.HelloCustom)
+			if err := uConn.ApplyPreset(&spec); err == nil {
+				return uConn
+			} else {
+				// ApplyPreset fails on a config no hello can be built from (no
+				// ServerName and no InsecureSkipVerify, an empty or oversized
+				// NextProtos entry), a failing random source or a malformed spec.
+				log.Warnln("custom fingerprint %s: %v, falling back to upstream preset", fingerprint.Str(), err)
+			}
 		} else {
-			// ApplyPreset fails on a config no hello can be built from (no
-			// ServerName and no InsecureSkipVerify, an empty or oversized
-			// NextProtos entry), a failing random source or a malformed spec.
-			// Chrome 133 is the closest hello; a config error then comes back
-			// from its BuildHandshakeState.
-			log.Warnln("chrome 155 fingerprint: %v, falling back to chrome 133", err)
+			log.Warnln("custom fingerprint %s spec: %v, falling back to upstream preset", fingerprint.Str(), specErr)
 		}
-		fingerprint = utls.HelloChrome_133
+		if fingerprint == HelloChrome155 {
+			fingerprint = utls.HelloChrome_133
+		} else if fingerprint == HelloFirefox156 || fingerprint == HelloFirefox160 {
+			fingerprint = utls.HelloFirefox_148
+		}
 	}
 	return utls.UClient(c, config, fingerprint)
 }

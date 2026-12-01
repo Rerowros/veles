@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -161,50 +162,39 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
 	return json.Marshal(mapping)
 }
 
+// A completed HEAD request can prove reachability even when the group's
+// expected status rejects it. Keep the global and per-task histories distinct.
+func (p *Proxy) recordDelay(key string, delay uint16, reachable, accepted bool) {
+	record := C.DelayHistory{Time: time.Now()}
+	if reachable {
+		record.Delay = delay
+	}
+	p.alive.Store(reachable)
+	p.history.PutBounded(record, defaultHistoriesNum)
+
+	state, _ := p.extra.LoadOrStoreFn(key, func() *internalProxyState {
+		return &internalProxyState{history: queue.New[C.DelayHistory](defaultHistoriesNum), alive: atomic.NewBool(true)}
+	})
+	if !accepted {
+		record.Delay = 0
+	}
+	state.alive.Store(reachable && accepted)
+	state.history.PutBounded(record, defaultHistoriesNum)
+}
+
 // URLTest get the delay for the specified URL
 // implements C.Proxy
 func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
-	var satisfied bool
-
-	defer func() {
-		alive := err == nil
-		record := C.DelayHistory{Time: time.Now()}
-		if alive {
-			record.Delay = t
-		}
-
-		p.alive.Store(alive)
-		p.history.Put(record)
-		if p.history.Len() > defaultHistoriesNum {
-			p.history.Pop()
-		}
-
-		state, _ := p.extra.LoadOrStoreFn(url, func() *internalProxyState {
-			return &internalProxyState{
-				history: queue.New[C.DelayHistory](defaultHistoriesNum),
-				alive:   atomic.NewBool(true),
-			}
-		})
-
-		if !satisfied {
-			record.Delay = 0
-			alive = false
-		}
-
-		state.alive.Store(alive)
-		state.history.Put(record)
-		if state.history.Len() > defaultHistoriesNum {
-			state.history.Pop()
-		}
-
-	}()
-
-	unifiedDelay := UnifiedDelay.Load()
-
 	addr, err := urlToMetadata(url)
 	if err != nil {
 		return
 	}
+
+	var satisfied bool
+
+	defer func() { p.recordDelay(url, t, err == nil, satisfied) }()
+
+	unifiedDelay := UnifiedDelay.Load()
 
 	start := time.Now()
 	instance, err := p.DialContext(ctx, &addr)
@@ -267,7 +257,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			start = second
 		} else {
 			if strings.HasPrefix(url, "http://") {
-				log.Errorln("%s failed to get the second response from %s: %v", p.Name(), url, ignoredErr)
+				log.Errorln("%s failed to get the second response from %s: %s", p.Name(), RedactURLForLog(url), RedactErrorURLs(ignoredErr))
 				log.Warnln("It is recommended to use HTTPS for provider.health-check.url and group.url to ensure better reliability. Due to some proxy providers hijacking test addresses and not being compatible with repeated HEAD requests, using HTTP may result in failed tests.")
 			}
 		}
@@ -297,19 +287,31 @@ func urlToMetadata(rawURL string) (addr C.Metadata, err error) {
 		return
 	}
 
+	if u.Scheme != "http" && u.Scheme != "https" {
+		err = fmt.Errorf("scheme %q is not supported", u.Scheme)
+		return
+	}
+	host := u.Hostname()
+	if host == "" {
+		err = fmt.Errorf("empty host in URL")
+		return
+	}
+
 	port := u.Port()
 	if port == "" {
-		switch u.Scheme {
-		case "https":
+		if u.Scheme == "https" {
 			port = "443"
-		case "http":
+		} else {
 			port = "80"
-		default:
-			err = fmt.Errorf("%s scheme not Support", rawURL)
+		}
+	} else {
+		portNum, parseErr := strconv.ParseUint(port, 10, 64)
+		if parseErr != nil || portNum < 1 || portNum > 65535 {
+			err = fmt.Errorf("invalid port %q", port)
 			return
 		}
 	}
 
-	err = addr.SetRemoteAddress(net.JoinHostPort(u.Hostname(), port))
+	err = addr.SetRemoteAddress(net.JoinHostPort(host, port))
 	return
 }

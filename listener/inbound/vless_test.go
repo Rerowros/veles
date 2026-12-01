@@ -377,6 +377,17 @@ func TestInboundVless_Reality(t *testing.T) {
 		ClientFingerprint: "chrome",
 	}
 	testInboundVless(t, inboundOptions, outboundOptions)
+	t.Run("firefox160", func(t *testing.T) {
+		client := outboundOptions
+		client.ClientFingerprint = "firefox160"
+		testInboundVless(t, inboundOptions, client)
+	})
+	t.Run("mlkem-firefox160", func(t *testing.T) {
+		client := outboundOptions
+		client.RealityOpts.SupportX25519MLKEM768 = true
+		client.RealityOpts.MLKEMClientFingerprint = "firefox160"
+		testInboundVless(t, inboundOptions, client)
+	})
 	t.Run("xtls-rprx-vision", func(t *testing.T) {
 		outboundOptions := outboundOptions
 		outboundOptions.Flow = "xtls-rprx-vision"

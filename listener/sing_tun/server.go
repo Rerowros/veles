@@ -40,7 +40,6 @@ var InterfaceName = "Meta"
 var EnforceBindInterface = false
 
 type Listener struct {
-	closed  bool
 	options LC.Tun
 	handler *ListenerHandler
 	tunName string
@@ -324,7 +323,6 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		DisableICMPForwarding: options.DisableICMPForwarding,
 	}
 	l = &Listener{
-		closed:  false,
 		options: options,
 		handler: handler,
 		tunName: tunName,
@@ -675,7 +673,6 @@ func parseRange[T constraints.Integer](uidRanges []ranges.Range[T], rangeList []
 }
 
 func (l *Listener) Close() error {
-	l.closed = true
 	resolver.RemoveSystemDnsBlacklist(l.dnsServerIp...)
 	if l.autoRedirectOutputMark != 0 {
 		dialer.DefaultRoutingMark.CompareAndSwap(l.autoRedirectOutputMark, 0)

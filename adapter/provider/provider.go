@@ -96,8 +96,19 @@ func (bp *baseProvider) HealthCheckURL() string {
 	return bp.healthCheck.url
 }
 
+func (bp *baseProvider) publicTestURL() string {
+	if bp.healthCheck.minBytes > 0 {
+		return adapter.RedactURLForLog(bp.healthCheck.url)
+	}
+	return bp.healthCheck.url
+}
+
 func (bp *baseProvider) RegisterHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
 	bp.healthCheck.registerHealthCheckTask(url, expectedStatus, filter, interval)
+}
+
+func (bp *baseProvider) RegisterTransferHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint, transfer TransferHealthCheckOption) {
+	bp.healthCheck.registerTransferHealthCheckTask(url, expectedStatus, filter, interval, transfer)
 }
 
 func (bp *baseProvider) setProxies(proxies []C.Proxy) {
@@ -133,7 +144,7 @@ func (pp *proxySetProvider) MarshalJSON() ([]byte, error) {
 		Type:             pp.Type().String(),
 		VehicleType:      pp.VehicleType().String(),
 		Proxies:          pp.Proxies(),
-		TestUrl:          pp.healthCheck.url,
+		TestUrl:          pp.publicTestURL(),
 		ExpectedStatus:   pp.healthCheck.expectedStatus.String(),
 		UpdatedAt:        pp.UpdatedAt(),
 		SubscriptionInfo: pp.subscriptionInfo,
@@ -242,7 +253,7 @@ func (ip *inlineProvider) MarshalJSON() ([]byte, error) {
 		Type:           ip.Type().String(),
 		VehicleType:    ip.VehicleType().String(),
 		Proxies:        ip.Proxies(),
-		TestUrl:        ip.healthCheck.url,
+		TestUrl:        ip.publicTestURL(),
 		ExpectedStatus: ip.healthCheck.expectedStatus.String(),
 		UpdatedAt:      ip.updateAt,
 	})
@@ -304,7 +315,7 @@ func (cp *compatibleProvider) MarshalJSON() ([]byte, error) {
 		Type:           cp.Type().String(),
 		VehicleType:    cp.VehicleType().String(),
 		Proxies:        cp.Proxies(),
-		TestUrl:        cp.healthCheck.url,
+		TestUrl:        cp.publicTestURL(),
 		ExpectedStatus: cp.healthCheck.expectedStatus.String(),
 	})
 }

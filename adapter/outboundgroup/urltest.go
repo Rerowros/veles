@@ -6,6 +6,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/callback"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/singledo"
@@ -20,12 +22,14 @@ type URLTestOption struct {
 
 type URLTest struct {
 	*GroupBase
-	selected       string
+	selected       atomic.TypedValue[string]
 	testUrl        string
 	expectedStatus string
+	testState      string
+	transfer       bool
 	tolerance      uint16
 	disableUDP     bool
-	fastNode       C.Proxy
+	fastNode       atomic.TypedValue[C.Proxy]
 	fastSingle     *singledo.Single[C.Proxy]
 }
 
@@ -49,7 +53,7 @@ func (u *URLTest) Set(name string) error {
 }
 
 func (u *URLTest) ForceSet(name string) {
-	u.selected = name
+	u.selected.Store(name)
 	u.fastSingle.Reset()
 }
 
@@ -101,50 +105,63 @@ func (u *URLTest) healthCheck() {
 }
 
 func (u *URLTest) fast(touch bool) C.Proxy {
+	if u.transfer {
+		if cached := u.fastNode.Load(); cached != nil && !cached.AliveForTestUrl(u.testState) {
+			u.fastSingle.Reset()
+		}
+	}
 	elm, _, shared := u.fastSingle.Do(func() (C.Proxy, error) {
 		proxies := u.GetProxies(touch)
-		if u.selected != "" {
+		selected := u.selected.Load()
+		if selected != "" {
 			for _, proxy := range proxies {
-				if !proxy.AliveForTestUrl(u.testUrl) {
+				if !proxy.AliveForTestUrl(u.testState) {
 					continue
 				}
-				if proxy.Name() == u.selected {
-					u.fastNode = proxy
+				if proxy.Name() == selected {
+					u.fastNode.Store(proxy)
 					return proxy, nil
 				}
 			}
 		}
 
 		fast := proxies[0]
-		minDelay := fast.LastDelayForTestUrl(u.testUrl)
-		fastNotExist := true
+		minDelay := fast.LastDelayForTestUrl(u.testState)
+		currentFast := u.fastNode.Load()
+		var matchedFast C.Proxy
+		if currentFast != nil && proxies[0].Name() == currentFast.Name() {
+			matchedFast = proxies[0]
+		}
 
 		for _, proxy := range proxies[1:] {
-			if u.fastNode != nil && proxy.Name() == u.fastNode.Name() {
-				fastNotExist = false
+			if currentFast != nil && proxy.Name() == currentFast.Name() {
+				matchedFast = proxy
 			}
 
-			if !proxy.AliveForTestUrl(u.testUrl) {
+			if !proxy.AliveForTestUrl(u.testState) {
 				continue
 			}
 
-			delay := proxy.LastDelayForTestUrl(u.testUrl)
-			if delay < minDelay {
+			delay := proxy.LastDelayForTestUrl(u.testState)
+			if u.transfer && !fast.AliveForTestUrl(u.testState) || delay < minDelay {
 				fast = proxy
 				minDelay = delay
 			}
 
 		}
-		// tolerance
-		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) || u.fastNode.LastDelayForTestUrl(u.testUrl) > fast.LastDelayForTestUrl(u.testUrl)+u.tolerance {
-			u.fastNode = fast
+		// tolerance (always evaluate against the fresh proxy object from proxies)
+		if matchedFast == nil || !matchedFast.AliveForTestUrl(u.testState) || matchedFast.LastDelayForTestUrl(u.testState) > fast.LastDelayForTestUrl(u.testState)+u.tolerance {
+			u.fastNode.Store(fast)
+			return fast, nil
 		}
-		return u.fastNode, nil
+		if matchedFast != currentFast {
+			u.fastNode.Store(matchedFast)
+		}
+		return matchedFast, nil
 	})
 	if shared && touch { // a shared fastSingle.Do() may cause providers untouched, so we touch them again
 		u.Touch()
 	}
-
 	return elm
 }
 
@@ -167,13 +184,17 @@ func (u *URLTest) MarshalJSON() ([]byte, error) {
 	for _, proxy := range u.GetProxies(false) {
 		all = append(all, proxy.Name())
 	}
+	publicTestURL := u.testUrl
+	if u.transfer {
+		publicTestURL = adapter.RedactURLForLog(u.testUrl)
+	}
 	return json.Marshal(map[string]any{
 		"type":           u.Type().String(),
 		"now":            u.Now(),
 		"all":            all,
-		"testUrl":        u.testUrl,
+		"testUrl":        publicTestURL,
 		"expectedStatus": u.expectedStatus,
-		"fixed":          u.selected,
+		"fixed":          u.selected.Load(),
 		"hidden":         u.Hidden(),
 		"icon":           u.Icon(),
 		"emptyFallback":  u.EmptyFallback().Name(),
@@ -196,23 +217,33 @@ func NewURLTest(option GroupCommonOption, urlTestOption URLTestOption, emptyFall
 	if emptyFallback == nil {
 		return nil, errors.New("empty fallback proxy not exist")
 	}
+	state := transferState(option)
+	transferExpected, _ := utils.NewUnsignedRanges[uint16](option.ExpectedStatus)
 	urlTest := &URLTest{
 		GroupBase: NewGroupBase(GroupBaseOption{
-			Name:           option.Name,
-			Type:           C.URLTest,
-			Hidden:         option.Hidden,
-			Icon:           option.Icon,
-			Filter:         option.Filter,
-			ExcludeFilter:  option.ExcludeFilter,
-			ExcludeType:    option.ExcludeType,
-			TestTimeout:    option.TestTimeout,
-			MaxFailedTimes: option.MaxFailedTimes,
-			EmptyFallback:  emptyFallback,
-			Providers:      providers,
+			Name:             option.Name,
+			Type:             C.URLTest,
+			Hidden:           option.Hidden,
+			Icon:             option.Icon,
+			Filter:           option.Filter,
+			ExcludeFilter:    option.ExcludeFilter,
+			ExcludeType:      option.ExcludeType,
+			TestTimeout:      option.TestTimeout,
+			MaxFailedTimes:   option.MaxFailedTimes,
+			EmptyFallback:    emptyFallback,
+			Providers:        providers,
+			TransferURL:      option.URL,
+			TransferState:    state,
+			TransferExpected: transferExpected,
+			TransferTimeout:  groupTestTimeout(option),
+			TransferMinBytes: option.MinBytes,
+			TransferStall:    option.Stall,
 		}),
 		fastSingle:     singledo.NewSingle[C.Proxy](time.Second * 10),
 		disableUDP:     option.DisableUDP,
 		testUrl:        option.URL,
+		testState:      state,
+		transfer:       option.MinBytes > 0,
 		expectedStatus: option.ExpectedStatus,
 		tolerance:      urlTestOption.Tolerance,
 	}

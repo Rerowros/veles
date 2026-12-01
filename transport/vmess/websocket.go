@@ -14,6 +14,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/buf"
@@ -34,17 +36,21 @@ type websocketConn struct {
 	state          ws.State
 	reader         *wsutil.Reader
 	controlHandler wsutil.FrameHandlerFunc
+	writeMu        sync.Mutex
 
 	rawWriter N.ExtendedWriter
 }
 
 type websocketWithEarlyDataConn struct {
-	conn     N.ExtendedConn
-	underlay net.Conn
-	dialed   chan struct{}
-	cancel   context.CancelFunc
-	ctx      context.Context
-	config   *WebsocketConfig
+	conn      N.ExtendedConn
+	underlay  net.Conn
+	dialMu    sync.Mutex
+	dialed    chan struct{}
+	earlyDone chan struct{}
+	aborted   atomic.Bool
+	cancel    context.CancelFunc
+	ctx       context.Context
+	config    *WebsocketConfig
 }
 
 type WebsocketConfig struct {
@@ -104,7 +110,9 @@ func (wsc *websocketConn) Read(b []byte) (n int, err error) {
 
 // Write implements io.Writer.
 func (wsc *websocketConn) Write(b []byte) (n int, err error) {
+	wsc.writeMu.Lock()
 	err = wsutil.WriteMessage(wsc.Conn, wsc.state, ws.OpBinary, b)
+	wsc.writeMu.Unlock()
 	if err != nil {
 		return
 	}
@@ -155,7 +163,10 @@ func (wsc *websocketConn) WriteBuffer(buffer *buf.Buffer) error {
 		N.MaskWebSocket(maskKey, data)
 	}
 
-	return wsc.rawWriter.WriteBuffer(buffer)
+	wsc.writeMu.Lock()
+	err := wsc.rawWriter.WriteBuffer(buffer)
+	wsc.writeMu.Unlock()
+	return err
 }
 
 func (wsc *websocketConn) FrontHeadroom() int {
@@ -167,79 +178,177 @@ func (wsc *websocketConn) Upstream() any {
 }
 
 func (wsc *websocketConn) Close() error {
-	_ = wsc.Conn.SetWriteDeadline(time.Now().Add(time.Second * 5))
-	_ = wsutil.WriteMessage(wsc.Conn, wsc.state, ws.OpClose, ws.NewCloseFrameBody(ws.StatusNormalClosure, ""))
+	// Only send an OpClose frame when no writer currently holds writeMu;
+	// if a writer is blocked on a stalled socket, close the underlying conn
+	// immediately so Close never deadlocks and never interleaves a frame.
+	if wsc.writeMu.TryLock() {
+		_ = wsc.Conn.SetWriteDeadline(time.Now().Add(time.Second * 5))
+		_ = wsutil.WriteMessage(wsc.Conn, wsc.state, ws.OpClose, ws.NewCloseFrameBody(ws.StatusNormalClosure, ""))
+		wsc.writeMu.Unlock()
+	}
 	_ = wsc.Conn.Close()
 	return nil
 }
 
-func (wsedc *websocketWithEarlyDataConn) dial(earlyData []byte) error {
+func (wsedc *websocketWithEarlyDataConn) dialLocked(earlyData []byte) (int, error) {
 	base64DataBuf := &bytes.Buffer{}
 	base64EarlyDataEncoder := base64.NewEncoder(base64.RawURLEncoding, base64DataBuf)
 
 	earlyDataBuf := bytes.NewBuffer(earlyData)
+	prefixLen := len(earlyData)
+	if wsedc.config.MaxEarlyData < prefixLen {
+		prefixLen = wsedc.config.MaxEarlyData
+	}
 	if _, err := base64EarlyDataEncoder.Write(earlyDataBuf.Next(wsedc.config.MaxEarlyData)); err != nil {
-		return fmt.Errorf("failed to encode early data: %w", err)
+		return 0, fmt.Errorf("failed to encode early data: %w", err)
 	}
 
 	if err := base64EarlyDataEncoder.Close(); err != nil {
-		return fmt.Errorf("failed to encode early data tail: %w", err)
+		return 0, fmt.Errorf("failed to encode early data tail: %w", err)
 	}
 
 	conn, err := streamWebsocketConn(wsedc.ctx, wsedc.underlay, wsedc.config, base64DataBuf)
 	if err != nil {
 		_ = wsedc.Close()
-		return fmt.Errorf("failed to dial WebSocket: %w", err)
+		if conn != nil {
+			// Upgrade succeeded (101 received carrying early-data prefix) before ctx cancellation overwrote err.
+			return prefixLen, fmt.Errorf("failed to dial WebSocket: %w", err)
+		}
+		return 0, fmt.Errorf("failed to dial WebSocket: %w", err)
 	}
 
-	wsedc.conn = N.NewExtendedConn(conn)
+	ec := N.NewExtendedConn(conn)
+	if wsedc.ctx.Err() != nil {
+		_ = wsedc.underlay.Close()
+		return prefixLen, io.ErrClosedPipe
+	}
+
+	// Publish dialed immediately after upgrade so concurrent Read() can drain server responses
+	// while we finish writing any early-data tail under dialMu.
+	wsedc.conn = ec
 	close(wsedc.dialed)
-	if earlyDataBuf.Len() != 0 {
-		_, err = wsedc.conn.Write(earlyDataBuf.Bytes())
-	}
 
-	return err
+	written := prefixLen
+	if earlyDataBuf.Len() != 0 {
+		n, writeErr := ec.Write(earlyDataBuf.Bytes())
+		written += n
+		if writeErr != nil {
+			wsedc.aborted.Store(true)
+			wsedc.cancel()
+			// Close underlay directly without sending a WS OpClose frame:
+			// a partial binary frame may already be on the wire, and wsc.Close()
+			// would reset the write deadline (+5s) and append OpClose bytes into it.
+			_ = wsedc.underlay.Close()
+			return written, writeErr
+		}
+	}
+	if wsedc.earlyDone != nil {
+		close(wsedc.earlyDone)
+	}
+	return written, nil
 }
 
 func (wsedc *websocketWithEarlyDataConn) Write(b []byte) (int, error) {
-	select {
-	case <-wsedc.ctx.Done():
+	if wsedc.ctx.Err() != nil {
 		return 0, io.ErrClosedPipe
+	}
+	if wsedc.earlyDone != nil {
+		select {
+		case <-wsedc.ctx.Done():
+			return 0, io.ErrClosedPipe
+		case <-wsedc.earlyDone:
+			return wsedc.conn.Write(b)
+		default:
+		}
+	} else {
+		select {
+		case <-wsedc.ctx.Done():
+			return 0, io.ErrClosedPipe
+		case <-wsedc.dialed:
+			return wsedc.conn.Write(b)
+		default:
+		}
+	}
+
+	wsedc.dialMu.Lock()
+	if wsedc.ctx.Err() != nil {
+		wsedc.dialMu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	select {
 	case <-wsedc.dialed:
+		wsedc.dialMu.Unlock()
 		return wsedc.conn.Write(b)
 	default:
-		if err := wsedc.dial(b); err != nil {
-			return 0, err
-		}
-		return len(b), nil
+		n, err := wsedc.dialLocked(b)
+		wsedc.dialMu.Unlock()
+		return n, err
 	}
 }
 
 func (wsedc *websocketWithEarlyDataConn) WriteBuffer(buffer *buf.Buffer) error {
-	select {
-	case <-wsedc.ctx.Done():
+	if wsedc.ctx.Err() != nil {
+		buffer.Release()
 		return io.ErrClosedPipe
+	}
+	if wsedc.earlyDone != nil {
+		select {
+		case <-wsedc.ctx.Done():
+			buffer.Release()
+			return io.ErrClosedPipe
+		case <-wsedc.earlyDone:
+			return wsedc.conn.WriteBuffer(buffer)
+		default:
+		}
+	} else {
+		select {
+		case <-wsedc.ctx.Done():
+			buffer.Release()
+			return io.ErrClosedPipe
+		case <-wsedc.dialed:
+			return wsedc.conn.WriteBuffer(buffer)
+		default:
+		}
+	}
+
+	wsedc.dialMu.Lock()
+	if wsedc.ctx.Err() != nil {
+		wsedc.dialMu.Unlock()
+		buffer.Release()
+		return io.ErrClosedPipe
+	}
+	select {
 	case <-wsedc.dialed:
+		wsedc.dialMu.Unlock()
 		return wsedc.conn.WriteBuffer(buffer)
 	default:
-		if err := wsedc.dial(buffer.Bytes()); err != nil {
-			return err
-		}
-		return nil
+		defer buffer.Release()
+		_, err := wsedc.dialLocked(buffer.Bytes())
+		wsedc.dialMu.Unlock()
+		return err
 	}
 }
 
 func (wsedc *websocketWithEarlyDataConn) Read(b []byte) (int, error) {
+	if wsedc.ctx.Err() != nil {
+		return 0, io.ErrClosedPipe
+	}
 	select {
 	case <-wsedc.ctx.Done():
 		return 0, io.ErrClosedPipe
 	case <-wsedc.dialed:
+		if wsedc.ctx.Err() != nil {
+			return 0, io.ErrClosedPipe
+		}
 		return wsedc.conn.Read(b)
 	}
 }
 
 func (wsedc *websocketWithEarlyDataConn) Close() error {
 	wsedc.cancel()
+	if wsedc.aborted.Load() {
+		return wsedc.underlay.Close()
+	}
 	select {
 	case <-wsedc.dialed:
 		return wsedc.conn.Close()
@@ -322,11 +431,12 @@ func (wsedc *websocketWithEarlyDataConn) NeedHandshake() bool {
 func streamWebsocketWithEarlyDataConn(conn net.Conn, c *WebsocketConfig) (net.Conn, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	conn = &websocketWithEarlyDataConn{
-		dialed:   make(chan struct{}),
-		cancel:   cancel,
-		ctx:      ctx,
-		underlay: conn,
-		config:   c,
+		dialed:    make(chan struct{}),
+		earlyDone: make(chan struct{}),
+		cancel:    cancel,
+		ctx:       ctx,
+		underlay:  conn,
+		config:    c,
 	}
 	// websocketWithEarlyDataConn can't correct handle Deadline
 	// it will not apply the already set Deadline after Dial()
@@ -511,20 +621,36 @@ func StreamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig)
 }
 
 func newWebsocketConn(conn net.Conn, state ws.State) *websocketConn {
-	controlHandler := wsutil.ControlFrameHandler(conn, state)
-	return &websocketConn{
-		Conn:  conn,
-		state: state,
-		reader: &wsutil.Reader{
-			Source:          conn,
-			State:           state,
-			SkipHeaderCheck: true,
-			CheckUTF8:       false,
-			OnIntermediate:  controlHandler,
-		},
-		controlHandler: controlHandler,
-		rawWriter:      N.NewExtendedWriter(conn),
+	wsc := &websocketConn{
+		Conn:      conn,
+		state:     state,
+		rawWriter: N.NewExtendedWriter(conn),
 	}
+	// Read incoming control payloads without holding writeMu so a stalled Ping/Pong
+	// cannot block concurrent outbound Write calls or defeat SetWriteDeadline; only
+	// acquire writeMu to emit the complete buffered control response frame atomically.
+	controlHandler := func(h ws.Header, r io.Reader) error {
+		var out bytes.Buffer
+		err := wsutil.ControlFrameHandler(&out, state)(h, r)
+		if out.Len() > 0 {
+			wsc.writeMu.Lock()
+			_, writeErr := wsc.Conn.Write(out.Bytes())
+			wsc.writeMu.Unlock()
+			if err == nil {
+				err = writeErr
+			}
+		}
+		return err
+	}
+	wsc.reader = &wsutil.Reader{
+		Source:          conn,
+		State:           state,
+		SkipHeaderCheck: true,
+		CheckUTF8:       false,
+		OnIntermediate:  controlHandler,
+	}
+	wsc.controlHandler = controlHandler
+	return wsc
 }
 
 var replacer = strings.NewReplacer("+", "-", "/", "_", "=", "")
@@ -544,17 +670,26 @@ func decodeXray0rtt(requestHeader http.Header) []byte {
 }
 
 func IsWebSocketUpgrade(r *http.Request) bool {
-	return r.Header.Get("Upgrade") == "websocket"
+	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
 }
 
 func IsV2rayHttpUpdate(r *http.Request) bool {
 	return IsWebSocketUpgrade(r) && r.Header.Get("Sec-WebSocket-Key") == ""
 }
 
+var ErrNotWebSocketUpgrade = errors.New("not a websocket upgrade request")
+
 func StreamUpgradedWebsocketConn(w http.ResponseWriter, r *http.Request) (net.Conn, error) {
 	var conn net.Conn
 	var rw *bufio.ReadWriter
 	var err error
+	if !IsWebSocketUpgrade(r) {
+		return nil, ErrNotWebSocketUpgrade
+	}
+	hijacker, canHijack := w.(http.Hijacker)
+	if !canHijack {
+		return nil, errors.New("invalid connection, maybe HTTP/2")
+	}
 	isRaw := IsV2rayHttpUpdate(r)
 	w.Header().Set("Connection", "upgrade")
 	w.Header().Set("Upgrade", "websocket")
@@ -567,10 +702,6 @@ func StreamUpgradedWebsocketConn(w http.ResponseWriter, r *http.Request) (net.Co
 		if err != nil {
 			return nil, fmt.Errorf("flush response: %w", err)
 		}
-	}
-	hijacker, canHijack := w.(http.Hijacker)
-	if !canHijack {
-		return nil, errors.New("invalid connection, maybe HTTP/2")
 	}
 	conn, rw, err = hijacker.Hijack()
 	if err != nil {

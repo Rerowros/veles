@@ -11,6 +11,7 @@
 | `fragment-opts` | Нарезка начала TLS-соединения: `packets`, `length`, `delay`, `max-split`. Работает и у `type: direct` |
 | `mux.cool` | Xray Mux и XUDP, только для `type: vless` без `flow: xtls-rprx-vision` |
 | `network: xdrive` и `xdrive-opts` | Транспорт xdrive. С Xray-core 26.11.9 проверен только режим `local` |
+| `enable-session-resumption` | Возобновление TLS-сессий QUIC (`hysteria2` и `vless` XHTTP/H3), по умолчанию выключено |
 
 Если у REALITY не задан `support-x25519mlkem768`, ядро само подбирает ML-KEM под каждый сервер.
 
@@ -18,7 +19,15 @@
 
 Vision (`flow: xtls-rprx-vision`) добавляет случайный хвост и к крупным первым пакетам, как Xray-core.
 
-`client-fingerprint: chrome` — это Chrome 155, как у Xray-core с версии 26.11.9. Прежний отпечаток Chrome 133 доступен под именем `chrome133`, новый можно задать и явно: `chrome155`. Обычный Mihomo этих двух имён не знает.
+`client-fingerprint: chrome` — это Chrome 155, как у Xray-core с версии 26.11.9. Прежний отпечаток Chrome 133 доступен под именем `chrome133`, новый можно задать и явно: `chrome155`. Также доступны отпечатки `firefox160` и `firefox156` (и Xray-имена `hellofirefox_160` / `hellofirefox_156`) с ключом X25519MLKEM768 и GREASE ECH. Обычный Mihomo этих имён не знает.
+
+## Группы, сеть и DNS
+
+| Ключ | Что делает |
+|---|---|
+| `min-bytes`, `stall` (в `url-test` / `fallback`) | Проверка здоровья с чтением тела ответа: узел, замерший до `min-bytes` байт (таймаут замирания `stall` мс, по умолчанию 3000), считается мёртвым |
+| `tcp-connect-timeout` | Общий таймаут нового TCP-соединения туннеля (100–600000 мс или duration вроде `15s`; по умолчанию 5 с) |
+| `dns.serve-expired`, `dns.serve-expired-ttl` | Управление выдачей устаревших записей кэша DNS и пределом их возраста |
 
 ## Импорт ссылок Xray
 
@@ -32,7 +41,9 @@ Vision (`flow: xtls-rprx-vision`) добавляет случайный хвос
 - `GET /connections/failed` — снимок JSON (`?limit=N`) или поток WebSocket (`?interval=1000`);
 - `DELETE /connections/failed` — очистка буфера;
 - `GET /events?types=dial.error` — поток событий ошибок дозвона;
-- `GET /metrics` — счётчик `mihomo_dial_failures_total`.
+- `GET /metrics` — счётчик `mihomo_dial_failures_total`;
+- `GET /proxies/{name}/transfer` — проверка прокси с чтением тела ответа (`url`, `timeout`, `expected`, `min-bytes`, `max-bytes`, `stall`);
+- `GET /proxies/{name}/delay?detail=1` — возвращает безопасный текст ошибки (без URL) вместо общего сообщения.
 
 ## Скачивание подписок и провайдеров
 
@@ -47,7 +58,7 @@ Vision (`flow: xtls-rprx-vision`) добавляет случайный хвос
 - на iOS, как и на Android, не шлёт TCP keepalive, что бы ни стояло в `disable-keep-alive`;
 - на iOS hysteria, hysteria2 и tuic не шлют QUIC-пинг каждые 10 секунд; явный `heartbeat-interval` у tuic по-прежнему работает;
 - счётчик скорости засыпает через 5 секунд без трафика и просыпается от первого байта;
-- в сборке с тегом `with_low_memory` окна приёма QUIC (hysteria, hysteria2, tuic, shadowquic) ограничены 2 МБ на поток и 4 МБ на соединение.
+- в сборке с тегом `with_low_memory` окна приёма QUIC (hysteria, hysteria2, tuic, shadowquic и XHTTP/H3) ограничены 2 МБ на поток и 4 МБ на соединение, XHTTP `packet-up` ограничивает размер POST до 256 КиБ, параллелизм до 2 и байтовый бюджет неподтверждённых запросов до ~1 МиБ, а проверки с `min-bytes` ограничены 4 одновременными.
 
 ## Сервер
 

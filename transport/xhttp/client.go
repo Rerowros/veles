@@ -15,6 +15,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/common/httputils"
+	"github.com/metacubex/mihomo/constant/features"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptrace"
@@ -109,11 +110,22 @@ type PacketUpWriter struct {
 
 func newPacketUpWriter(parent context.Context, cfg *Config, scMaxEachPostBytes int, scMinPostsIntervalMs Range,
 	sessionID string, transport http.RoundTripper, maxInFlight int) *PacketUpWriter {
+	return newPacketUpWriterWithWindow(parent, cfg, scMaxEachPostBytes, scMinPostsIntervalMs, sessionID, transport, maxInFlight, packetUpMaxUnacked)
+}
+
+func newPacketUpWriterWithWindow(parent context.Context, cfg *Config, scMaxEachPostBytes int, scMinPostsIntervalMs Range,
+	sessionID string, transport http.RoundTripper, maxInFlight, maxUnacked int) *PacketUpWriter {
 	if maxInFlight < 1 {
 		maxInFlight = 1
 	}
 	if maxInFlight > packetUpMaxInFlightLimit {
 		maxInFlight = packetUpMaxInFlightLimit
+	}
+	if maxUnacked < 1 {
+		maxUnacked = 1
+	}
+	if maxUnacked > packetUpMaxUnacked {
+		maxUnacked = packetUpMaxUnacked
 	}
 	ctx, cancel := context.WithCancelCause(parent)
 	writer := &PacketUpWriter{
@@ -125,7 +137,7 @@ func newPacketUpWriter(parent context.Context, cfg *Config, scMaxEachPostBytes i
 		sessionID:            sessionID,
 		transport:            transport,
 		inFlight:             make(chan struct{}, maxInFlight),
-		unacked:              make([]chan struct{}, packetUpMaxUnacked),
+		unacked:              make([]chan struct{}, maxUnacked),
 	}
 	for i := range writer.unacked {
 		writer.unacked[i] = make(chan struct{}, 1)
@@ -340,12 +352,14 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 		if keepAlivePeriod < 0 {
 			keepAlivePeriod = 0
 		}
+		quicCfg := &quic.Config{
+			MaxIncomingStreams: -1, // don't allow the server to create bidirectional streams
+			KeepAlivePeriod:    keepAlivePeriod,
+			MaxIdleTimeout:     ConnIdleTimeout,
+		}
+		capH3QUICConfig(quicCfg)
 		return &http3.Transport{
-			QUICConfig: &quic.Config{
-				MaxIncomingStreams: -1, // don't allow the server to create bidirectional streams
-				KeepAlivePeriod:    keepAlivePeriod,
-				MaxIdleTimeout:     ConnIdleTimeout,
-			},
+			QUICConfig: quicCfg,
 			Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
 				return dialQUIC(ctx, cfg)
 			},
@@ -364,13 +378,17 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 			}
 			return wrapped, nil
 		}
+		maxIdle := PacketUpMaxInFlight
+		if features.WithLowMemory {
+			maxIdle = lowMemoryPacketUpMaxInFlight
+		}
 		return &http.Transport{
 			DialContext:     dialContext,
 			DialTLSContext:  dialContext,
 			IdleConnTimeout: ConnIdleTimeout,
-			// packet-up keeps up to PacketUpMaxInFlight requests (one
+			// packet-up keeps up to maxIdle requests (one
 			// connection each) in flight; keep them for the next requests
-			MaxIdleConnsPerHost: PacketUpMaxInFlight,
+			MaxIdleConnsPerHost: maxIdle,
 			ForceAttemptHTTP2:   false, // only http/1.1
 		}
 	}
@@ -774,8 +792,9 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 		Path:   downloadCfg.NormalizedPath(),
 	}
 
-	writer := newPacketUpWriter(c.ctx, c.cfg, c.scMaxEachPostBytes.Rand(), c.scMinPostsIntervalMs,
-		sessionID, uploadTransport, int(packetUpMaxInFlight.Load()))
+	postBytes, maxInFlight, maxUnacked := packetUpLimits(c.scMaxEachPostBytes.Rand(), int(packetUpMaxInFlight.Load()))
+	writer := newPacketUpWriterWithWindow(c.ctx, c.cfg, postBytes, c.scMinPostsIntervalMs,
+		sessionID, uploadTransport, maxInFlight, maxUnacked)
 	conn := &Conn{writer: writer}
 
 	// Async download: avoid blocking on CDN response header buffering

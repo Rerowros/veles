@@ -144,6 +144,22 @@ func (a *ARC[K, V]) Len() int {
 	return a.len
 }
 
+// Delete removes key from the cache and its ghost lists if present.
+func (a *ARC[K, V]) Delete(key K) {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+
+	ent, ok := a.cache[key]
+	if !ok {
+		return
+	}
+	ent.detach()
+	if !ent.ghost && a.len > 0 {
+		a.len--
+	}
+	delete(a.cache, key)
+}
+
 func (a *ARC[K, V]) req(ent *entry[K, V]) {
 	switch {
 	case ent.ll == a.t1 || ent.ll == a.t2:
@@ -205,23 +221,35 @@ func (a *ARC[K, V]) req(ent *entry[K, V]) {
 
 func (a *ARC[K, V]) delLRU(list *list.List[*entry[K, V]]) {
 	lru := list.Back()
+	if lru == nil {
+		return
+	}
 	list.Remove(lru)
-	a.len--
+	if !lru.Value.ghost && a.len > 0 {
+		a.len--
+	}
 	delete(a.cache, lru.Value.key)
 }
 
 func (a *ARC[K, V]) replace(ent *entry[K, V]) {
-	if a.t1.Len() > 0 && ((a.t1.Len() > a.p) || (ent.ll == a.b2 && a.t1.Len() == a.p)) {
+	if a.t1.Len()+a.t2.Len() < a.c {
+		return
+	}
+	if a.t1.Len() > 0 && (a.t2.Len() == 0 || a.t1.Len() > a.p || (ent.ll == a.b2 && a.t1.Len() == a.p)) {
 		lru := a.t1.Back().Value
 		lru.value = lo.Empty[V]()
+		if !lru.ghost && a.len > 0 {
+			a.len--
+		}
 		lru.ghost = true
-		a.len--
 		lru.setMRU(a.b1)
-	} else {
+	} else if a.t2.Len() > 0 {
 		lru := a.t2.Back().Value
 		lru.value = lo.Empty[V]()
+		if !lru.ghost && a.len > 0 {
+			a.len--
+		}
 		lru.ghost = true
-		a.len--
 		lru.setMRU(a.b2)
 	}
 }

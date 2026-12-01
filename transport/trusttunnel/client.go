@@ -44,6 +44,7 @@ type ClientOptions struct {
 
 type Client struct {
 	ctx              context.Context
+	cancel           context.CancelFunc
 	dialer           C.Dialer
 	dialOptions      DialOptionsFunc
 	server           string
@@ -51,13 +52,19 @@ type Client struct {
 	roundTripper     http.RoundTripper
 	startOnce        sync.Once
 	healthCheck      bool
+	healthCheckMu    sync.Mutex
 	healthCheckTimer *time.Timer
 	count            atomic.Int64
 }
 
 func NewClient(ctx context.Context, options ClientOptions) (client *Client, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	clientCtx, cancel := context.WithCancel(ctx)
 	client = &Client{
-		ctx:         ctx,
+		ctx:         clientCtx,
+		cancel:      cancel,
 		dialer:      options.Dialer,
 		dialOptions: options.DialOptions,
 		server:      options.Server,
@@ -67,16 +74,19 @@ func NewClient(ctx context.Context, options ClientOptions) (client *Client, err 
 		if len(options.TLSConfig.NextProtos) == 0 {
 			options.TLSConfig.NextProtos = []string{"h3"}
 		} else if !slices.Contains(options.TLSConfig.NextProtos, "h3") {
+			cancel()
 			return nil, errors.New("require alpn h3")
 		}
 		err = client.quicRoundTripper(options.TLSConfig, options.QUICCongestionControl, options.QUICCwnd, options.QUICBBRProfile)
 		if err != nil {
+			cancel()
 			return nil, err
 		}
 	} else {
 		if len(options.TLSConfig.NextProtos) == 0 {
 			options.TLSConfig.NextProtos = []string{"h2"}
 		} else if !slices.Contains(options.TLSConfig.NextProtos, "h2") {
+			cancel()
 			return nil, errors.New("require alpn h2")
 		}
 		client.h2RoundTripper(options.TLSConfig)
@@ -114,18 +124,31 @@ func (c *Client) h2RoundTripper(tlsConfig *vmess.TLSConfig) {
 }
 
 func (c *Client) start() {
-	if c.healthCheck {
-		c.healthCheckTimer = time.NewTimer(DefaultHealthCheckTimeout)
-		go c.loopHealthCheck()
+	if !c.healthCheck {
+		return
 	}
+	c.healthCheckMu.Lock()
+	if c.ctx.Err() != nil {
+		c.healthCheckMu.Unlock()
+		return
+	}
+	timer := time.NewTimer(DefaultHealthCheckTimeout)
+	c.healthCheckTimer = timer
+	c.healthCheckMu.Unlock()
+	go c.loopHealthCheck(timer)
 }
 
-func (c *Client) loopHealthCheck() {
+func (c *Client) loopHealthCheck(timer *time.Timer) {
 	for {
 		select {
-		case <-c.healthCheckTimer.C:
+		case <-timer.C:
 		case <-c.ctx.Done():
-			c.healthCheckTimer.Stop()
+			c.healthCheckMu.Lock()
+			timer.Stop()
+			c.healthCheckMu.Unlock()
+			return
+		}
+		if c.ctx.Err() != nil {
 			return
 		}
 		ctx, cancel := context.WithTimeout(c.ctx, DefaultHealthCheckTimeout)
@@ -135,7 +158,9 @@ func (c *Client) loopHealthCheck() {
 }
 
 func (c *Client) resetHealthCheckTimer() {
-	if c.healthCheckTimer == nil {
+	c.healthCheckMu.Lock()
+	defer c.healthCheckMu.Unlock()
+	if c.healthCheckTimer == nil || c.ctx.Err() != nil {
 		return
 	}
 	c.healthCheckTimer.Reset(DefaultHealthCheckTimeout)
@@ -249,10 +274,15 @@ func (c *Client) ListenICMP(ctx context.Context) (*IcmpConn, error) {
 }
 
 func (c *Client) Close() error {
+	if c.cancel != nil {
+		c.cancel()
+	}
 	httputils.CloseTransport(c.roundTripper)
+	c.healthCheckMu.Lock()
 	if c.healthCheckTimer != nil {
 		c.healthCheckTimer.Stop()
 	}
+	c.healthCheckMu.Unlock()
 	return nil
 }
 
@@ -277,6 +307,7 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 
 type PoolClient struct {
 	mutex          sync.Mutex
+	closed         bool
 	maxConnections int
 	minStreams     int
 	maxStreams     int
@@ -334,6 +365,7 @@ func (c *PoolClient) ListenICMP(ctx context.Context) (*IcmpConn, error) {
 func (c *PoolClient) Close() error {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
+	c.closed = true
 	var errs []error
 	for _, t := range c.clients {
 		if err := t.Close(); err != nil {
@@ -347,6 +379,9 @@ func (c *PoolClient) Close() error {
 func (c *PoolClient) getClient() (*Client, error) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
+	if c.closed {
+		return nil, net.ErrClosed
+	}
 	var transport *Client
 	for _, t := range c.clients {
 		if transport == nil || t.count.Load() < transport.count.Load() {

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/common/buf"
 	N "github.com/metacubex/mihomo/common/net"
@@ -19,49 +21,65 @@ type Conn struct {
 	dst      *DstAddr
 	id       uuid.UUID
 	addons   *Addons
-	received bool
-	sent     bool
+	received atomic.Bool
+	sent     atomic.Bool
+	writeMu  sync.Mutex
 }
 
 func (vc *Conn) Read(b []byte) (int, error) {
-	if !vc.received {
+	if !vc.received.Load() {
 		if err := vc.recvResponse(); err != nil {
 			return 0, err
 		}
-		vc.received = true
+		vc.received.Store(true)
 	}
 	return vc.ExtendedConn.Read(b)
 }
 
 func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
-	if !vc.received {
+	if !vc.received.Load() {
 		if err := vc.recvResponse(); err != nil {
 			return err
 		}
-		vc.received = true
+		vc.received.Store(true)
 	}
 	return vc.ExtendedConn.ReadBuffer(buffer)
 }
 
 func (vc *Conn) Write(p []byte) (int, error) {
-	if !vc.sent {
-		if err := vc.sendRequest(p); err != nil {
-			return 0, err
+	if !vc.sent.Load() {
+		vc.writeMu.Lock()
+		if !vc.sent.Load() {
+			err := vc.sendRequest(p)
+			if err != nil {
+				vc.writeMu.Unlock()
+				return 0, err
+			}
+			vc.sent.Store(true)
+			vc.writeMu.Unlock()
+			return len(p), nil
 		}
-		vc.sent = true
-		return len(p), nil
+		vc.writeMu.Unlock()
 	}
 
 	return vc.ExtendedConn.Write(p)
 }
 
 func (vc *Conn) WriteBuffer(buffer *buf.Buffer) error {
-	if !vc.sent {
-		if err := vc.sendRequest(buffer.Bytes()); err != nil {
-			return err
+	if !vc.sent.Load() {
+		vc.writeMu.Lock()
+		if !vc.sent.Load() {
+			defer buffer.Release()
+			err := vc.sendRequest(buffer.Bytes())
+			if err != nil {
+				vc.writeMu.Unlock()
+				return err
+			}
+			vc.sent.Store(true)
+			vc.writeMu.Unlock()
+			return nil
 		}
-		vc.sent = true
-		return nil
+		vc.writeMu.Unlock()
 	}
 
 	return vc.ExtendedConn.WriteBuffer(buffer)
@@ -144,15 +162,15 @@ func (vc *Conn) Upstream() any {
 }
 
 func (vc *Conn) ReaderReplaceable() bool {
-	return vc.received
+	return vc.received.Load()
 }
 
 func (vc *Conn) WriterReplaceable() bool {
-	return vc.sent
+	return vc.sent.Load()
 }
 
 func (vc *Conn) NeedHandshake() bool {
-	return !vc.sent
+	return !vc.sent.Load()
 }
 
 // newConn return a Conn instance

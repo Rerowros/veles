@@ -397,11 +397,16 @@ func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.C
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
 	client := http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 		Transport: &http.Transport{
 			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				return uConn, nil
 			},
-			Protocols: protocols,
+			Protocols:             protocols,
+			DisableKeepAlives:     true,
+			ResponseHeaderTimeout: 8 * time.Second,
 		},
 	}
 	request, err := http.NewRequest("GET", "https://"+serverName, nil)

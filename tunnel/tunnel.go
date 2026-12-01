@@ -603,10 +603,14 @@ func handleTCPConn(connCtx C.ConnContext) {
 
 	peekMutex := sync.Mutex{}
 	if !conn.Peeked() {
+		peekTimeout := 200 * time.Millisecond
+		if connectTimeout := TCPConnectTimeout(); connectTimeout > 0 && connectTimeout < peekTimeout {
+			peekTimeout = connectTimeout
+		}
 		peekMutex.Lock()
 		go func() {
 			defer peekMutex.Unlock()
-			_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			_ = conn.SetReadDeadline(time.Now().Add(peekTimeout))
 			_, _ = conn.Peek(1)
 			_ = conn.SetReadDeadline(time.Time{})
 		}()
@@ -634,7 +638,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 	var peekBytes []byte
 	var peekLen int
 
-	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
+	ctx, cancel := tcpConnectContext(context.Background())
 	defer cancel()
 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
 		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
@@ -657,8 +661,18 @@ func handleTCPConn(connCtx C.ConnContext) {
 			}()
 			peekMutex.Lock()
 			defer peekMutex.Unlock()
+			if err = ctx.Err(); err != nil {
+				return
+			}
 			peekBytes, _ = conn.Peek(conn.Buffered())
-			_, err = remoteConn.Write(peekBytes)
+			hsConn := remoteConn
+			if dl, ok := ctx.Deadline(); ok {
+				_ = hsConn.SetWriteDeadline(dl)
+			}
+			doneHandshake := N.SetupContextForConn(ctx, hsConn)
+			_, err = hsConn.Write(peekBytes)
+			doneHandshake(&err)
+			_ = hsConn.SetWriteDeadline(time.Time{})
 			if err != nil {
 				return
 			}

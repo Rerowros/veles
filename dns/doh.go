@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -115,6 +116,7 @@ func (doh *dnsOverHTTPS) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.
 	m = m.Copy()
 	id := m.Id
 	m.Id = 0
+	padDNSMsgToBlock(m, defaultEDNS0PaddingBlock)
 	defer func() {
 		// Restore the original ID to not break compatibility with proxies.
 		m.Id = id
@@ -229,12 +231,8 @@ func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client,
 	}
 	defer httpResp.Body.Close()
 
-	body, err := io.ReadAll(httpResp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", doh.url, err)
-	}
-
 	if httpResp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(httpResp.Body, 4096))
 		return nil,
 			fmt.Errorf(
 				"expected status %d, got %d from %s",
@@ -244,13 +242,20 @@ func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client,
 			)
 	}
 
+	body, err := io.ReadAll(io.LimitReader(httpResp.Body, MaxMsgSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", doh.url, err)
+	}
+	if len(body) > MaxMsgSize {
+		return nil, fmt.Errorf("response body too large from %s: %d > %d", doh.url, len(body), MaxMsgSize)
+	}
+
 	resp = &D.Msg{}
 	err = resp.Unpack(body)
 	if err != nil {
 		return nil, fmt.Errorf(
-			"unpacking response from %s: body is %s: %w",
+			"unpacking response from %s: %w",
 			doh.url,
-			body,
 			err,
 		)
 	}
@@ -355,6 +360,19 @@ func (doh *dnsOverHTTPS) getClient(ctx context.Context) (c *http.Client, isCache
 	return doh.client, false, err
 }
 
+func (doh *dnsOverHTTPS) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 3 {
+		return http.ErrUseLastResponse
+	}
+	if doh.url.Scheme == "https" && !strings.EqualFold(req.URL.Scheme, "https") {
+		return http.ErrUseLastResponse
+	}
+	if !strings.EqualFold(req.URL.Host, doh.url.Host) {
+		return http.ErrUseLastResponse
+	}
+	return nil
+}
+
 // createClient creates a new *http.Client instance.  The HTTP protocol version
 // will depend on whether HTTP3 is allowed and provided by this upstream.  Note,
 // that we'll attempt to establish a QUIC connection when creating the client in
@@ -366,9 +384,10 @@ func (doh *dnsOverHTTPS) createClient(ctx context.Context) (*http.Client, error)
 	}
 
 	client := &http.Client{
-		Transport: transport,
-		Timeout:   DefaultTimeout,
-		Jar:       nil,
+		Transport:     transport,
+		Timeout:       DefaultTimeout,
+		Jar:           nil,
+		CheckRedirect: doh.checkRedirect,
 	}
 
 	doh.client = client

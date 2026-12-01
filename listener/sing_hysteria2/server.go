@@ -34,7 +34,6 @@ import (
 )
 
 type Listener struct {
-	closed       bool
 	config       LC.Hysteria2Server
 	udpListeners []net.PacketConn
 	services     []*hysteria2.Service[string]
@@ -67,7 +66,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 		return nil, err
 	}
 
-	sl = &Listener{false, config, nil, nil}
+	sl = &Listener{config: config}
 
 	tlsConfig := &tls.Config{
 		Time:       ntp.Now,
@@ -280,7 +279,6 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 }
 
 func (l *Listener) Close() error {
-	l.closed = true
 	var retErr error
 	for _, service := range l.services {
 		err := service.Close()

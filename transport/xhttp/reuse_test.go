@@ -1,6 +1,7 @@
 package xhttp
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -196,4 +197,76 @@ func TestManagerRotateOnConnReuseLimit(t *testing.T) {
 
 	transport3.Close()
 	manager.Close()
+}
+
+func TestManagerRotateOnReusableSecsWhileStreamOpen(t *testing.T) {
+	var created atomic.Int64
+
+	manager, err := NewReuseManager(&ReuseConfig{
+		MaxConcurrency:   "4",
+		MaxConnections:   "1",
+		HMaxRequestTimes: "100",
+		HMaxReusableSecs: "1",
+	}, makeTestTransportFactory(&created))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	transport1 := manager.GetTransport().(*ReuseTransport)
+	id1 := transportID(transport1)
+
+	// Keep transport1 open past h-max-reusable-secs.
+	time.Sleep(1100 * time.Millisecond)
+
+	transport2 := manager.GetTransport().(*ReuseTransport)
+	id2 := transportID(transport2)
+
+	if id1 == id2 {
+		t.Fatalf("expected fresh transport after unreusableAt elapsed while stream #1 still open, got same id %d", id1)
+	}
+
+	transport2.Close()
+	transport1.Close()
+	manager.Close()
+}
+
+func TestManagerConcurrentGetAndCloseNeverReturnsClosedEntry(t *testing.T) {
+	var created atomic.Int64
+	manager, err := NewReuseManager(&ReuseConfig{
+		MaxConcurrency:   "2",
+		MaxConnections:   "1",
+		HMaxRequestTimes: "2",
+		HMaxReusableSecs: "1",
+	}, makeTestTransportFactory(&created))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	var returnedClosed atomic.Bool
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 400; i++ {
+				rt := manager.GetTransport().(*ReuseTransport)
+				if rt.entry.isClosed() {
+					returnedClosed.Store(true)
+				}
+				if id%2 == 0 && i%10 == 0 {
+					// Nudge unreusableAt into the past on every 10th iteration to hammer
+					// the expiry boundary between releaseEntry and GetTransport.
+					manager.mu.Lock()
+					rt.entry.unreusableAt = time.Now().Add(-time.Millisecond)
+					manager.mu.Unlock()
+				}
+				rt.Close()
+			}
+		}(g)
+	}
+	wg.Wait()
+	if returnedClosed.Load() {
+		t.Fatal("GetTransport returned an entry already marked closed")
+	}
 }

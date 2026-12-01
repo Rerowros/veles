@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -43,6 +44,7 @@ import (
 	T "github.com/metacubex/mihomo/tunnel"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 
+	yamlv3 "go.yaml.in/yaml/v3"
 	"golang.org/x/exp/slices"
 )
 
@@ -62,6 +64,7 @@ type General struct {
 	GeodataLoader     string                  `json:"geodata-loader"`
 	GeositeMatcher    string                  `json:"geosite-matcher"`
 	TCPConcurrent     bool                    `json:"tcp-concurrent"`
+	TCPConnectTimeout int64                   `json:"tcp-connect-timeout"`
 	FindProcessMode   process.FindProcessMode `json:"find-process-mode"`
 	Sniffing          bool                    `json:"sniffing"`
 	GlobalUA          string                  `json:"global-ua"`
@@ -165,6 +168,8 @@ type DNS struct {
 	DefaultNameserver     []dns.NameServer
 	CacheAlgorithm        string
 	CacheMaxSize          int
+	ServeExpired          *bool
+	ServeExpiredTTL       time.Duration
 	FakeIPRange           netip.Prefix
 	FakeIPPool            *fakeip.Pool
 	FakeIPRange6          netip.Prefix
@@ -247,6 +252,8 @@ type RawDNS struct {
 	DefaultNameserver            []string                            `yaml:"default-nameserver" json:"default-nameserver"`
 	CacheAlgorithm               string                              `yaml:"cache-algorithm" json:"cache-algorithm"`
 	CacheMaxSize                 int                                 `yaml:"cache-max-size" json:"cache-max-size"`
+	ServeExpired                 *bool                               `yaml:"serve-expired" json:"serve-expired"`
+	ServeExpiredTTL              OptionalScalar                      `yaml:"serve-expired-ttl" json:"serve-expired-ttl"`
 	NameServerPolicy             *orderedmap.OrderedMap[string, any] `yaml:"nameserver-policy" json:"nameserver-policy"`
 	ProxyServerNameserver        []string                            `yaml:"proxy-server-nameserver" json:"proxy-server-nameserver"`
 	ProxyServerNameserverPolicy  *orderedmap.OrderedMap[string, any] `yaml:"proxy-server-nameserver-policy" json:"proxy-server-nameserver-policy"`
@@ -525,6 +532,7 @@ type RawConfig struct {
 	GeodataLoader                 string                  `yaml:"geodata-loader" json:"geodata-loader"`
 	GeositeMatcher                string                  `yaml:"geosite-matcher" json:"geosite-matcher"`
 	TCPConcurrent                 bool                    `yaml:"tcp-concurrent" json:"tcp-concurrent"`
+	TCPConnectTimeout             OptionalScalar          `yaml:"tcp-connect-timeout" json:"tcp-connect-timeout"`
 	HealthWithoutAuth             bool                    `yaml:"health-without-auth" json:"health-without-auth"`
 	FindProcessMode               process.FindProcessMode `yaml:"find-process-mode" json:"find-process-mode"`
 	GlobalClientFingerprint       string                  `yaml:"global-client-fingerprint" json:"global-client-fingerprint"`
@@ -858,7 +866,173 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 //go:linkname temporaryUpdateGeneral
 func temporaryUpdateGeneral(general *General) func()
 
+// OptionalScalar preserves the exact YAML scalar text (avoiding octal or float
+// rewrites for values like 09, 030, or >MaxUint64) and accepts non-scalar nodes
+// without failing profile load so P22 soft validation can warn and fall back.
+type OptionalScalar struct {
+	Raw       string
+	NonScalar bool
+}
+
+func (s *OptionalScalar) UnmarshalYAML(value *yamlv3.Node) error {
+	if value == nil || value.Tag == "!!null" {
+		s.Raw = ""
+		s.NonScalar = false
+		return nil
+	}
+	if value.Kind != yamlv3.ScalarNode {
+		s.Raw = ""
+		s.NonScalar = true
+		return nil
+	}
+	s.Raw = value.Value
+	s.NonScalar = false
+	return nil
+}
+
+func (s *OptionalScalar) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		s.Raw = ""
+		s.NonScalar = false
+		return nil
+	}
+	if trimmed[0] == '[' || trimmed[0] == '{' {
+		s.Raw = ""
+		s.NonScalar = true
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var str string
+		if err := json.Unmarshal(data, &str); err != nil {
+			s.Raw = ""
+			s.NonScalar = true
+			return nil
+		}
+		s.Raw = str
+		s.NonScalar = false
+		return nil
+	}
+	s.Raw = trimmed
+	s.NonScalar = false
+	return nil
+}
+
+func (s OptionalScalar) MarshalYAML() (any, error) {
+	if s.NonScalar || s.Raw == "" {
+		return nil, nil
+	}
+	return s.Raw, nil
+}
+
+func (s OptionalScalar) MarshalJSON() ([]byte, error) {
+	if s.NonScalar || s.Raw == "" {
+		return []byte("null"), nil
+	}
+	return json.Marshal(s.Raw)
+}
+
+func isASCIIUnsignedInt(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseYAMLDecimalInt64(s string) (int64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	neg := false
+	body := s
+	if body[0] == '-' || body[0] == '+' {
+		neg = body[0] == '-'
+		body = body[1:]
+	}
+	if body == "" || body[0] == '_' || body[len(body)-1] == '_' {
+		return 0, false
+	}
+	var digits strings.Builder
+	digits.Grow(len(body) + 1)
+	if neg {
+		digits.WriteByte('-')
+	}
+	prevUnderscore := false
+	for i := 0; i < len(body); i++ {
+		ch := body[i]
+		if ch == '_' {
+			if prevUnderscore {
+				return 0, false
+			}
+			prevUnderscore = true
+			continue
+		}
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		prevUnderscore = false
+		digits.WriteByte(ch)
+	}
+	ms, err := strconv.ParseInt(digits.String(), 10, 64)
+	if err != nil {
+		return 0, true // integer literal overflow
+	}
+	return ms, true
+}
+
+// Bare integers are milliseconds; Go duration strings (e.g. "15s") are also
+// accepted. Invalid types or out-of-range values warn and fall back to 0 (5s
+// default) so a typo does not fail profile load (P22).
+func parseTCPConnectTimeout(raw OptionalScalar) int64 {
+	if raw.NonScalar {
+		log.Warnln("ignore non-scalar tcp-connect-timeout, use default")
+		return 0
+	}
+	s := strings.TrimSpace(raw.Raw)
+	if s == "" {
+		return 0
+	}
+	validate := func(ms int64) int64 {
+		if err := T.ValidateTCPConnectTimeout(ms); err != nil {
+			log.Warnln("ignore invalid tcp-connect-timeout, use default: %s", err)
+			return 0
+		}
+		return ms
+	}
+	if ms, isInt := parseYAMLDecimalInt64(s); isInt {
+		if ms == 0 && strings.TrimLeft(strings.TrimLeft(strings.ReplaceAll(s, "_", ""), "+-"), "0") != "" {
+			log.Warnln("ignore invalid tcp-connect-timeout %q, use default", s)
+			return 0
+		}
+		return validate(ms)
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		if d < 0 {
+			log.Warnln("ignore invalid tcp-connect-timeout %q, use default", s)
+			return 0
+		}
+		if d == 0 {
+			return 0
+		}
+		minDur := time.Duration(T.MinTCPConnectTimeout) * time.Millisecond
+		maxDur := time.Duration(T.MaxTCPConnectTimeout) * time.Millisecond
+		if d < minDur || d > maxDur {
+			log.Warnln("ignore invalid tcp-connect-timeout %q, use default", s)
+			return 0
+		}
+		return validate(d.Milliseconds())
+	}
+	log.Warnln("ignore invalid tcp-connect-timeout %q, use default", s)
+	return 0
+}
+
 func parseGeneral(cfg *RawConfig) (*General, error) {
+	tcpConnectTimeout := parseTCPConnectTimeout(cfg.TCPConnectTimeout)
 	if cfg.GlobalClientFingerprint != "" {
 		log.Errorln("The `global-client-fingerprint` configuration is removed, please set `client-fingerprint` directly on the proxy instead")
 	}
@@ -897,6 +1071,7 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
 		GeodataLoader:     cfg.GeodataLoader,
 		GeositeMatcher:    cfg.GeositeMatcher,
 		TCPConcurrent:     cfg.TCPConcurrent,
+		TCPConnectTimeout: tcpConnectTimeout,
 		FindProcessMode:   cfg.FindProcessMode,
 		GlobalUA:          cfg.GlobalUA,
 		ETagSupport:       cfg.ETagSupport,
@@ -1538,6 +1713,41 @@ func parseNameServerPolicy(nsPolicy *orderedmap.OrderedMap[string, any], adapter
 	return policy, nil
 }
 
+const maxServeExpiredTTL = 30 * 24 * time.Hour
+
+// Bare integers are seconds, matching DNS record TTLs; duration strings (e.g. "1m30s")
+// are also accepted. Values above 30 days are clamped; invalid values or non-scalar
+// YAML types warn and fall back to 0 (unlimited) so a typo does not fail profile load (P22).
+func parseServeExpiredTTL(raw OptionalScalar) time.Duration {
+	if raw.NonScalar {
+		log.Warnln("ignore non-scalar dns.serve-expired-ttl, use unlimited (0)")
+		return 0
+	}
+	value := strings.TrimSpace(raw.Raw)
+	if value == "" {
+		return 0
+	}
+	const maxSecs = uint64(maxServeExpiredTTL / time.Second)
+	if isASCIIUnsignedInt(value) {
+		secs, err := strconv.ParseUint(value, 10, 64)
+		if errors.Is(err, strconv.ErrRange) || secs > maxSecs {
+			log.Warnln("dns.serve-expired-ttl %q exceeds 30d; clamped to %s", value, maxServeExpiredTTL)
+			return maxServeExpiredTTL
+		}
+		return time.Duration(secs) * time.Second
+	}
+	ttl, err := time.ParseDuration(value)
+	if err != nil || ttl < 0 {
+		log.Warnln("ignore invalid dns.serve-expired-ttl %q, use unlimited (0)", value)
+		return 0
+	}
+	if ttl > maxServeExpiredTTL {
+		log.Warnln("dns.serve-expired-ttl %q exceeds 30d; clamped to %s", value, maxServeExpiredTTL)
+		return maxServeExpiredTTL
+	}
+	return ttl
+}
+
 func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS, error) {
 	cfg := rawCfg.DNS
 	if cfg.Enable && len(cfg.NameServer) == 0 {
@@ -1548,7 +1758,11 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS,
 		return nil, fmt.Errorf("if “respect-rules” is turned on, “proxy-server-nameserver” cannot be empty")
 	}
 
+	ttl := parseServeExpiredTTL(cfg.ServeExpiredTTL)
+	var err error
 	dnsCfg := &DNS{
+		ServeExpired:      cfg.ServeExpired,
+		ServeExpiredTTL:   ttl,
 		Enable:            cfg.Enable,
 		Listen:            cfg.Listen,
 		ListenRoutingMark: cfg.ListenRoutingMark,
@@ -1561,7 +1775,6 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS,
 		CacheAlgorithm:    cfg.CacheAlgorithm,
 		CacheMaxSize:      cfg.CacheMaxSize,
 	}
-	var err error
 	if dnsCfg.NameServer, err = parseNameServer(cfg.NameServer, cfg.RespectRules, cfg.PreferH3); err != nil {
 		return nil, err
 	}

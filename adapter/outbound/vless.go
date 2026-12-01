@@ -56,6 +56,11 @@ type Vless struct {
 	restlsConfig    *restls.Config
 	jlsConfig       *jls.Config
 	realityConfig   *tlsC.RealityConfig
+	// QUIC session caches are non-nil only when enable-session-resumption is
+	// set. Main and download legs stay separate because their TLS policies may
+	// differ even when their address and SNI are identical.
+	quicSessions         tls.ClientSessionCache
+	downloadQUICSessions tls.ClientSessionCache
 }
 
 type VlessOption struct {
@@ -92,6 +97,9 @@ type VlessOption struct {
 	PrivateKey        string            `proxy:"private-key,omitempty"`
 	ServerName        string            `proxy:"servername,omitempty"`
 	ClientFingerprint string            `proxy:"client-fingerprint,omitempty"`
+	// EnableSessionResumption enables TLS session resumption only for the QUIC
+	// connections used by XHTTP over HTTP/3. It defaults to false.
+	EnableSessionResumption bool `proxy:"enable-session-resumption,omitempty"`
 }
 
 type XHTTPOptions struct {
@@ -512,6 +520,20 @@ func parseVlessAddr(metadata *C.Metadata, xudp bool) *vless.DstAddr {
 	}
 }
 
+// dialH3QUIC opens an XHTTP HTTP/3 connection. A fresh TLS config is built by
+// the caller for every dial, so attaching the outbound's cache here cannot
+// affect non-QUIC transports or another proxy.
+func (v *Vless) dialH3QUIC(ctx context.Context, addr string, tlsConfig *tls.Config, cfg *quic.Config, sessions tls.ClientSessionCache) (*quic.Conn, error) {
+	if sessions != nil {
+		tlsConfig.ClientSessionCache = sessions
+	}
+	_, quicConn, err := common.DialQuic(ctx, addr, v.DialOptions(), v.dialer, tlsConfig, cfg, common.DialQuicOption{Early: true})
+	if err == nil && sessions != nil {
+		logQUICResumption(v.Name(), quicConn)
+	}
+	return quicConn, err
+}
+
 func NewVless(option VlessOption) (*Vless, error) {
 	var addons *vless.Addons
 	if len(option.Flow) >= 16 {
@@ -670,6 +692,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 			return nil, err
 		}
 	case "xhttp":
+		v.quicSessions = newQUICSessionCache(option.EnableSessionResumption)
 		requestHost := v.option.XHTTPOpts.Host
 		if requestHost == "" {
 			if v.option.ServerName != "" {
@@ -763,11 +786,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 					if err != nil {
 						return nil, err
 					}
-					_, quicConn, err := common.DialQuic(ctx, v.addr, v.DialOptions(), v.dialer, tlsConfig, cfg, common.DialQuicOption{Early: true})
-					if err != nil {
-						return nil, err
-					}
-					return quicConn, nil
+					return v.dialH3QUIC(ctx, v.addr, tlsConfig, cfg, v.quicSessions)
 				},
 				v.option.ALPN,
 				hKeepAlivePeriod,
@@ -883,6 +902,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 			}
 
 			cfg.DownloadConfig = &downloadCfg
+			v.downloadQUICSessions = newQUICSessionCache(option.EnableSessionResumption)
 
 			makeDownloadTransport = func() http.RoundTripper {
 				return xhttp.NewTransport(
@@ -954,11 +974,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 						if err != nil {
 							return nil, err
 						}
-						_, quicConn, err := common.DialQuic(ctx, downloadAddr, v.DialOptions(), v.dialer, tlsConfig, cfg, common.DialQuicOption{Early: true})
-						if err != nil {
-							return nil, err
-						}
-						return quicConn, nil
+						return v.dialH3QUIC(ctx, downloadAddr, tlsConfig, cfg, v.downloadQUICSessions)
 					},
 					downloadALPN,
 					downloadHKeepAlivePeriod,

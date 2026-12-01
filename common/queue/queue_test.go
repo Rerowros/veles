@@ -8,6 +8,27 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestBoundedHistory(t *testing.T) {
+	q := New[int](3)
+	for i := 0; i < 10; i++ {
+		q.PutBounded(i, 3)
+	}
+	assert.Equal(t, []int{7, 8, 9}, q.Copy())
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				q.PutBounded(j, 3)
+				_ = q.Last()
+			}
+		}()
+	}
+	wg.Wait()
+	assert.Equal(t, int64(3), q.Len())
+}
+
 // TestQueuePut tests the Put method of Queue
 func TestQueuePut(t *testing.T) {
 	// Initialize a new queue

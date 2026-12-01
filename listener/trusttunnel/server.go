@@ -21,7 +21,6 @@ import (
 )
 
 type Listener struct {
-	closed       bool
 	config       LC.TrustTunnelServer
 	listeners    []net.Listener
 	udpListeners []net.PacketConn
@@ -151,7 +150,6 @@ func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 }
 
 func (l *Listener) Close() error {
-	l.closed = true
 	var retErr error
 	for _, lis := range l.services {
 		err := lis.Close()

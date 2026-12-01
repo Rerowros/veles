@@ -128,11 +128,15 @@ func jlsClientHTTPFallback(ctx context.Context, uConn net.Conn, serverName strin
 		protocols.SetHTTP1(true)
 	}
 	client := http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 		Transport: &http.Transport{
 			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				return uConn, nil
 			},
-			Protocols: protocols,
+			Protocols:         protocols,
+			DisableKeepAlives: true,
 		},
 	}
 	request, err := http.NewRequestWithContext(ctx, "GET", "https://"+serverName, nil)

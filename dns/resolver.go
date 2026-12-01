@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/arc"
@@ -28,6 +29,7 @@ type dnsClient interface {
 type dnsCache interface {
 	GetWithExpire(key string) (*D.Msg, time.Time, bool)
 	SetWithExpire(key string, value *D.Msg, expire time.Time)
+	Delete(key string)
 	Clear()
 }
 
@@ -48,6 +50,9 @@ type Resolver struct {
 	cache                 dnsCache
 	policy                []dnsPolicy
 	defaultResolver       *Resolver
+	noServeExpired        bool
+	serveExpiredTTL       time.Duration
+	refreshing            sync.Map // question keys with a background refresh in progress
 }
 
 func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
@@ -153,14 +158,9 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	if len(m.Question) == 0 {
 		return nil, errors.New("should have one question at least")
 	}
-	continueFetch := false
 	defer func() {
-		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
-				defer cancel()
-				_, _ = r.exchangeWithoutCache(ctx, m) // ignore result, just for putMsgToCache
-			}()
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			r.refreshInBackground(m)
 		}
 	}()
 
@@ -170,16 +170,37 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	if hit {
 		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
 		now := time.Now()
-		if expireTime.Before(now) {
-			setMsgTTL(msg, uint32(1)) // Continue fetch
-			continueFetch = true
+		if !now.Before(expireTime) {
+			if r.noServeExpired || (r.serveExpiredTTL > 0 && now.Sub(expireTime) > r.serveExpiredTTL) {
+				return r.exchangeWithoutCache(ctx, m)
+			}
+			setMsgTTL(msg, 1)
+			r.refreshInBackground(m)
 		} else {
 			// updating TTL by subtracting common delta time from each DNS record
-			updateMsgTTL(msg, uint32(time.Until(expireTime).Seconds()))
+			updateMsgTTL(msg, uint32(expireTime.Sub(now).Seconds()))
 		}
 		return
 	}
 	return r.exchangeWithoutCache(ctx, m)
+}
+
+func (r *Resolver) refreshInBackground(query *D.Msg) {
+	key := query.Question[0].String()
+	if _, pending := r.refreshing.LoadOrStore(key, struct{}{}); pending {
+		return
+	}
+	query = query.Copy()
+	go func() {
+		defer r.refreshing.Delete(key)
+		// Another lookup may have replaced the stale answer before we got here.
+		if _, expiry, ok := r.cache.GetWithExpire(key); ok && time.Now().Before(expiry) {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
+		defer cancel()
+		_, _ = r.exchangeWithoutCache(ctx, query)
+	}()
 }
 
 // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
@@ -483,6 +504,8 @@ type Config struct {
 	ProxyServerPolicy    []Policy
 	CacheAlgorithm       string
 	CacheMaxSize         int
+	DisableServeExpired  bool
+	ServeExpiredTTL      time.Duration
 }
 
 func (config Config) newCache() dnsCache {
@@ -631,6 +654,12 @@ func NewResolver(config Config) (rs Resolvers) {
 		r.fallbackIPFilters = config.FallbackIPFilter
 		r.fallbackDomainFilters = config.FallbackDomainFilter
 		r.fallbackLazyQuery = config.FallbackLazyQuery
+	}
+	for _, res := range []*Resolver{defaultResolver, r, rs.DirectResolver, rs.ProxyResolver} {
+		if res != nil {
+			res.noServeExpired = config.DisableServeExpired
+			res.serveExpiredTTL = config.ServeExpiredTTL
+		}
 	}
 
 	return

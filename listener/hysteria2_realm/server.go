@@ -21,7 +21,6 @@ import (
 )
 
 type Listener struct {
-	closed    bool
 	config    LC.Hysteria2RealmServer
 	listeners []net.Listener
 	server    *server
@@ -117,7 +116,6 @@ func New(config LC.Hysteria2RealmServer, lc C.InboundListenConfig, tunnel C.Tunn
 }
 
 func (l *Listener) Close() error {
-	l.closed = true
 	var retErr error
 	for _, lis := range l.listeners {
 		err := lis.Close()

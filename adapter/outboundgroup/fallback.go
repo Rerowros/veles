@@ -6,6 +6,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/callback"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
@@ -19,8 +21,11 @@ type Fallback struct {
 	*GroupBase
 	disableUDP     bool
 	testUrl        string
-	selected       string
+	selected       atomic.TypedValue[string]
 	expectedStatus string
+	testState      string
+	minBytes       int64
+	stall          time.Duration
 }
 
 func (f *Fallback) Now() string {
@@ -83,13 +88,17 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
 	for _, proxy := range f.GetProxies(false) {
 		all = append(all, proxy.Name())
 	}
+	publicTestURL := f.testUrl
+	if f.minBytes > 0 {
+		publicTestURL = adapter.RedactURLForLog(f.testUrl)
+	}
 	return json.Marshal(map[string]any{
 		"type":           f.Type().String(),
 		"now":            f.Now(),
 		"all":            all,
-		"testUrl":        f.testUrl,
+		"testUrl":        publicTestURL,
 		"expectedStatus": f.expectedStatus,
-		"fixed":          f.selected,
+		"fixed":          f.selected.Load(),
 		"hidden":         f.Hidden(),
 		"icon":           f.Icon(),
 		"emptyFallback":  f.EmptyFallback().Name(),
@@ -104,19 +113,21 @@ func (f *Fallback) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 
 func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
 	proxies := f.GetProxies(touch)
-	for _, proxy := range proxies {
-		if len(f.selected) == 0 {
-			if proxy.AliveForTestUrl(f.testUrl) {
-				return proxy
-			}
-		} else {
-			if proxy.Name() == f.selected {
-				if proxy.AliveForTestUrl(f.testUrl) {
+	selected := f.selected.Load()
+	if len(selected) != 0 {
+		for _, proxy := range proxies {
+			if proxy.Name() == selected {
+				if proxy.AliveForTestUrl(f.testState) {
 					return proxy
-				} else {
-					f.selected = ""
 				}
+				f.selected.CompareAndSwap(selected, "")
+				break
 			}
+		}
+	}
+	for _, proxy := range proxies {
+		if proxy.AliveForTestUrl(f.testState) {
+			return proxy
 		}
 	}
 
@@ -136,19 +147,31 @@ func (f *Fallback) Set(name string) error {
 		return errors.New("proxy not exist")
 	}
 
-	f.selected = name
-	if !p.AliveForTestUrl(f.testUrl) {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(5000))
+	f.selected.Store(name)
+	if !p.AliveForTestUrl(f.testState) {
+		timeout := 5 * time.Second
+		if f.minBytes > 0 {
+			timeout = groupTestTimeoutMS(f.testTimeout)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		expectedStatus, _ := utils.NewUnsignedRanges[uint16](f.expectedStatus)
-		_, _ = p.URLTest(ctx, f.testUrl, expectedStatus)
+		if f.minBytes > 0 {
+			if tester, ok := p.(interface {
+				TransferTest(context.Context, string, string, utils.IntRanges[uint16], int64, time.Duration) (adapter.TransferResult, error)
+			}); ok {
+				_, _ = tester.TransferTest(ctx, f.testUrl, f.testState, expectedStatus, f.minBytes, f.stall)
+			}
+		} else {
+			_, _ = p.URLTest(ctx, f.testUrl, expectedStatus)
+		}
 	}
 
 	return nil
 }
 
 func (f *Fallback) ForceSet(name string) {
-	f.selected = name
+	f.selected.Store(name)
 }
 
 func (f *Fallback) Providers() []P.ProxyProvider {
@@ -159,23 +182,41 @@ func (f *Fallback) Proxies() []C.Proxy {
 	return f.GetProxies(false)
 }
 
+func (f *Fallback) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (map[string]uint16, error) {
+	if f.minBytes > 0 {
+		return f.GroupBase.URLTest(ctx, f.testUrl, expectedStatus)
+	}
+	return f.GroupBase.URLTest(ctx, url, expectedStatus)
+}
+
 func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyFallback C.Proxy, providers []P.ProxyProvider) (*Fallback, error) {
+	state := transferState(option)
+	transferExpected, _ := utils.NewUnsignedRanges[uint16](option.ExpectedStatus)
 	return &Fallback{
 		GroupBase: NewGroupBase(GroupBaseOption{
-			Name:           option.Name,
-			Type:           C.Fallback,
-			Hidden:         option.Hidden,
-			Icon:           option.Icon,
-			Filter:         option.Filter,
-			ExcludeFilter:  option.ExcludeFilter,
-			ExcludeType:    option.ExcludeType,
-			TestTimeout:    option.TestTimeout,
-			MaxFailedTimes: option.MaxFailedTimes,
-			EmptyFallback:  emptyFallback,
-			Providers:      providers,
+			Name:             option.Name,
+			Type:             C.Fallback,
+			Hidden:           option.Hidden,
+			Icon:             option.Icon,
+			Filter:           option.Filter,
+			ExcludeFilter:    option.ExcludeFilter,
+			ExcludeType:      option.ExcludeType,
+			TestTimeout:      option.TestTimeout,
+			MaxFailedTimes:   option.MaxFailedTimes,
+			EmptyFallback:    emptyFallback,
+			Providers:        providers,
+			TransferURL:      option.URL,
+			TransferState:    state,
+			TransferExpected: transferExpected,
+			TransferTimeout:  groupTestTimeout(option),
+			TransferMinBytes: option.MinBytes,
+			TransferStall:    option.Stall,
 		}),
 		disableUDP:     option.DisableUDP,
 		testUrl:        option.URL,
 		expectedStatus: option.ExpectedStatus,
+		testState:      state,
+		minBytes:       option.MinBytes,
+		stall:          option.Stall,
 	}, nil
 }

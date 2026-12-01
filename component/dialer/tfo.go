@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/metacubex/tfo-go"
@@ -13,6 +14,7 @@ var DisableTFO = false
 
 type tfoConn struct {
 	net.Conn
+	mu     sync.Mutex
 	closed bool
 	dialed chan bool
 	cancel context.CancelFunc
@@ -20,65 +22,93 @@ type tfoConn struct {
 	dialFn func(ctx context.Context, earlyData []byte) (net.Conn, error)
 }
 
+func (c *tfoConn) getConn() (net.Conn, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Conn, c.closed
+}
+
 func (c *tfoConn) Dial(earlyData []byte) (err error) {
+	if _, closed := c.getConn(); closed {
+		return net.ErrClosed
+	}
 	conn, err := c.dialFn(c.ctx, earlyData)
 	if err != nil {
-		return
+		return err
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = conn.Close()
+		return net.ErrClosed
 	}
 	c.Conn = conn
-	c.dialed <- true
-	return err
+	c.mu.Unlock()
+	select {
+	case c.dialed <- true:
+	default:
+	}
+	return nil
 }
 
 func (c *tfoConn) Read(b []byte) (n int, err error) {
-	if c.closed {
+	conn, closed := c.getConn()
+	if closed {
 		return 0, io.ErrClosedPipe
 	}
-	if c.Conn == nil {
+	if conn == nil {
 		select {
 		case <-c.ctx.Done():
 			return 0, io.ErrUnexpectedEOF
 		case <-c.dialed:
 		}
+		conn, closed = c.getConn()
+		if closed || conn == nil {
+			return 0, io.ErrClosedPipe
+		}
 	}
-	return c.Conn.Read(b)
+	return conn.Read(b)
 }
 
 func (c *tfoConn) Write(b []byte) (n int, err error) {
-	if c.closed {
+	conn, closed := c.getConn()
+	if closed {
 		return 0, io.ErrClosedPipe
 	}
-	if c.Conn == nil {
+	if conn == nil {
 		if err := c.Dial(b); err != nil {
 			return 0, err
 		}
 		return len(b), nil
 	}
 
-	return c.Conn.Write(b)
+	return conn.Write(b)
 }
 
 func (c *tfoConn) Close() error {
+	c.mu.Lock()
 	c.closed = true
+	conn := c.Conn
+	c.mu.Unlock()
 	c.cancel()
-	if c.Conn == nil {
+	if conn == nil {
 		return nil
 	}
-	return c.Conn.Close()
+	return conn.Close()
 }
 
 func (c *tfoConn) LocalAddr() net.Addr {
-	if c.Conn == nil {
-		return &net.TCPAddr{}
+	if conn, _ := c.getConn(); conn != nil {
+		return conn.LocalAddr()
 	}
-	return c.Conn.LocalAddr()
+	return &net.TCPAddr{}
 }
 
 func (c *tfoConn) RemoteAddr() net.Addr {
-	if c.Conn == nil {
-		return &net.TCPAddr{}
+	if conn, _ := c.getConn(); conn != nil {
+		return conn.RemoteAddr()
 	}
-	return c.Conn.RemoteAddr()
+	return &net.TCPAddr{}
 }
 
 func (c *tfoConn) SetDeadline(t time.Time) error {
@@ -89,40 +119,44 @@ func (c *tfoConn) SetDeadline(t time.Time) error {
 }
 
 func (c *tfoConn) SetReadDeadline(t time.Time) error {
-	if c.Conn == nil {
-		return nil
+	if conn, _ := c.getConn(); conn != nil {
+		return conn.SetReadDeadline(t)
 	}
-	return c.Conn.SetReadDeadline(t)
+	return nil
 }
 
 func (c *tfoConn) SetWriteDeadline(t time.Time) error {
-	if c.Conn == nil {
-		return nil
+	if conn, _ := c.getConn(); conn != nil {
+		return conn.SetWriteDeadline(t)
 	}
-	return c.Conn.SetWriteDeadline(t)
+	return nil
 }
 
 func (c *tfoConn) Upstream() any {
-	if c.Conn == nil { // ensure return a nil interface not an interface with nil value
-		return nil
+	if conn, _ := c.getConn(); conn != nil {
+		return conn
 	}
-	return c.Conn
+	return nil
 }
 
 func (c *tfoConn) NeedAdditionalReadDeadline() bool {
-	return c.Conn == nil
+	conn, _ := c.getConn()
+	return conn == nil
 }
 
 func (c *tfoConn) NeedHandshake() bool {
-	return c.Conn == nil
+	conn, _ := c.getConn()
+	return conn == nil
 }
 
 func (c *tfoConn) ReaderReplaceable() bool {
-	return c.Conn != nil
+	conn, _ := c.getConn()
+	return conn != nil
 }
 
 func (c *tfoConn) WriterReplaceable() bool {
-	return c.Conn != nil
+	conn, _ := c.getConn()
+	return conn != nil
 }
 
 func dialTFO(ctx context.Context, netDialer net.Dialer, network, address string) (net.Conn, error) {

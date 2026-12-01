@@ -20,9 +20,9 @@ import (
 )
 
 const (
-	extALPN     = 16
-	extALPSOld  = 17513 // draft-vvv-tls-alps-01 (0x4469)
-	extALPSNew  = 17613 // draft-ietf-tls-alps-00 (0x44cd)
+	extALPN    = 16
+	extALPSOld = 17513 // draft-vvv-tls-alps-01 (0x4469)
+	extALPSNew = 17613 // draft-ietf-tls-alps-00 (0x44cd)
 )
 
 func parseALPNProtocols(data []byte) ([]string, error) {
@@ -82,6 +82,8 @@ func TestVelesWebsocketHandshakeStripsALPS(t *testing.T) {
 		"chrome133",
 		"chrome120",
 		"firefox",
+		"firefox156",
+		"firefox160",
 		"safari",
 		"edge",
 	}
@@ -157,7 +159,7 @@ func TestVelesWebsocketHandshakeStripsALPS(t *testing.T) {
 // with ALPN negotiating http/1.1 when BuildWebsocketHandshakeState is used.
 func TestVelesWebsocketTLSHandshakeSuccess(t *testing.T) {
 	cert := generateTestCertificate(t, "example.com")
-	fps := []string{"chrome", "chrome155", "chrome133", "firefox", "safari"}
+	fps := []string{"chrome", "chrome155", "chrome133", "firefox", "firefox156", "firefox160", "safari"}
 
 	for _, fpName := range fps {
 		t.Run(fpName, func(t *testing.T) {

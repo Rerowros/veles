@@ -65,6 +65,7 @@ func FingerprintSupportsX25519MLKEM768(id UClientHelloID) bool {
 }
 
 func GetFingerprint(clientFingerprint string) (UClientHelloID, bool) {
+	clientFingerprint = strings.ToLower(strings.TrimSpace(clientFingerprint))
 	if len(clientFingerprint) == 0 || clientFingerprint == "none" {
 		return UClientHelloID{}, false
 	}
@@ -148,11 +149,15 @@ var fingerprints = map[string]UClientHelloID{
 	"random":  {},
 
 	// classical fingerprints without X25519MLKEM768
-	"chrome120":  utls.HelloChrome_120,
-	"chrome133":  utls.HelloChrome_133, // P20: what "chrome" was before
-	"chrome155":  HelloChrome155,
-	"firefox120": utls.HelloFirefox_120,
-	"safari16":   utls.HelloSafari_16_0,
+	"chrome120":        utls.HelloChrome_120,
+	"chrome133":        utls.HelloChrome_133, // P20: what "chrome" was before
+	"chrome155":        HelloChrome155,
+	"firefox156":       HelloFirefox156,
+	"firefox160":       HelloFirefox160,
+	"hellofirefox_156": HelloFirefox156,
+	"hellofirefox_160": HelloFirefox160,
+	"firefox120":       utls.HelloFirefox_120,
+	"safari16":         utls.HelloSafari_16_0,
 
 	// deprecated fingerprints should not be used
 	"chrome_psk":                 utls.HelloChrome_100_PSK,

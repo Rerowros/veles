@@ -80,6 +80,7 @@ func putMsgToCache(c dnsCache, q D.Question, msg *D.Msg) {
 		ttl = minimalTTL(lo.Concat(msg.Answer, msg.Ns, msg.Extra))
 	}
 	if ttl == 0 {
+		c.Delete(q.String())
 		return
 	}
 

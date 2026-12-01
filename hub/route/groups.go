@@ -3,6 +3,7 @@ package route
 import (
 	"context"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
@@ -73,11 +74,16 @@ func getGroupDelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	expectedStatus, err := utils.NewUnsignedRanges[uint16](query.Get("expected"))
+	expectedRaw := strings.TrimSpace(query.Get("expected"))
+	expectedStatus, err := utils.NewUnsignedRanges[uint16](expectedRaw)
 	if err != nil {
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, ErrBadRequest)
 		return
+	}
+	if expectedRaw != "" && len(expectedStatus) == 0 {
+		// Preserve an explicit wildcard (e.g. expected=*) distinctly from an omitted parameter.
+		expectedStatus, _ = utils.NewUnsignedRanges[uint16]("0-65535")
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), time.Millisecond*time.Duration(timeout))

@@ -8,25 +8,50 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/common/lru"
 	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/constant/features"
 	"github.com/metacubex/mihomo/log"
 )
+
+const (
+	udpNATMaxEntries          = 4096
+	udpNATLowMemMaxEntries    = 1024
+	udpNATMappingMaxAgeSecond = 300
+)
+
+func udpNATCacheSize() int {
+	if features.WithLowMemory {
+		return udpNATLowMemMaxEntries
+	}
+	return udpNATMaxEntries
+}
+
+type reverseTargetEntry struct {
+	origin    netip.Addr
+	ambiguous bool
+}
 
 type packetSender struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	ch     chan C.PacketAdapter
 
-	// destination NAT mapping
-	originToTarget map[string]netip.Addr
-	targetToOrigin map[netip.Addr]netip.Addr
-	mappingMutex   sync.RWMutex
+	// destination NAT mapping (bounded per association)
+	originToTarget     *lru.LruCache[string, netip.Addr]
+	targetPortToOrigin *lru.LruCache[netip.AddrPort, reverseTargetEntry]
+	targetToOrigin     *lru.LruCache[netip.Addr, reverseTargetEntry]
+	mappingMutex       sync.Mutex
 }
 
 // newPacketSender return a chan based C.PacketSender
 // It ensures that packets can be sent sequentially and without blocking
 func newPacketSender() C.PacketSender {
+	return newPacketSenderWithLimits(udpNATCacheSize(), udpNATMappingMaxAgeSecond)
+}
+
+func newPacketSenderWithLimits(maxEntries int, maxAgeSeconds int64) *packetSender {
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := make(chan C.PacketAdapter, senderCapacity)
 	return &packetSender{
@@ -34,30 +59,93 @@ func newPacketSender() C.PacketSender {
 		cancel: cancel,
 		ch:     ch,
 
-		originToTarget: make(map[string]netip.Addr),
-		targetToOrigin: make(map[netip.Addr]netip.Addr),
+		originToTarget: lru.New(
+			lru.WithSize[string, netip.Addr](maxEntries),
+			lru.WithAge[string, netip.Addr](maxAgeSeconds),
+			lru.WithUpdateAgeOnGet[string, netip.Addr](),
+		),
+		targetPortToOrigin: lru.New(
+			lru.WithSize[netip.AddrPort, reverseTargetEntry](maxEntries),
+			lru.WithAge[netip.AddrPort, reverseTargetEntry](maxAgeSeconds),
+			lru.WithUpdateAgeOnGet[netip.AddrPort, reverseTargetEntry](),
+		),
+		targetToOrigin: lru.New(
+			lru.WithSize[netip.Addr, reverseTargetEntry](maxEntries),
+			lru.WithAge[netip.Addr, reverseTargetEntry](maxAgeSeconds),
+			lru.WithUpdateAgeOnGet[netip.Addr, reverseTargetEntry](),
+		),
+	}
+}
+
+func (s *packetSender) recordReverseMappingLocked(originAddr netip.Addr, targetAddr netip.Addr, dstPort uint16) {
+	if !originAddr.IsValid() || !targetAddr.IsValid() {
+		return
+	}
+	unmappedTarget := targetAddr.Unmap()
+	unmappedOrigin := originAddr.Unmap()
+	if dstPort != 0 {
+		ap := netip.AddrPortFrom(unmappedTarget, dstPort)
+		if prev, ok := s.targetPortToOrigin.Get(ap); ok {
+			if prev.ambiguous || (prev.origin.IsValid() && prev.origin != unmappedOrigin) {
+				s.targetPortToOrigin.Set(ap, reverseTargetEntry{ambiguous: true})
+			}
+		} else {
+			s.targetPortToOrigin.Set(ap, reverseTargetEntry{origin: unmappedOrigin})
+		}
+	}
+	if prev, ok := s.targetToOrigin.Get(unmappedTarget); ok {
+		if prev.ambiguous || (prev.origin.IsValid() && prev.origin != unmappedOrigin) {
+			s.targetToOrigin.Set(unmappedTarget, reverseTargetEntry{ambiguous: true})
+		}
+	} else {
+		s.targetToOrigin.Set(unmappedTarget, reverseTargetEntry{origin: unmappedOrigin})
 	}
 }
 
 func (s *packetSender) AddMapping(originMetadata *C.Metadata, metadata *C.Metadata) {
+	if originMetadata == nil || metadata == nil {
+		return
+	}
 	s.mappingMutex.Lock()
 	defer s.mappingMutex.Unlock()
 	originKey := originMetadata.String()
 	originAddr := originMetadata.DstIP
 	targetAddr := metadata.DstIP
-	if addr := s.originToTarget[originKey]; !addr.IsValid() { // overwrite only if the record is illegal
-		s.originToTarget[originKey] = targetAddr
+	if originKey != "" && targetAddr.IsValid() {
+		unmappedTarget := targetAddr.Unmap()
+		if existing, ok := s.originToTarget.Get(originKey); !ok || !existing.IsValid() {
+			s.originToTarget.Set(originKey, unmappedTarget)
+		}
 	}
-	if addr := s.targetToOrigin[targetAddr]; !addr.IsValid() { // overwrite only if the record is illegal
-		s.targetToOrigin[targetAddr] = originAddr
+	s.recordReverseMappingLocked(originAddr, targetAddr, metadata.DstPort)
+}
+
+func (s *packetSender) RestoreReadFromAddrPort(addrPort netip.AddrPort) netip.Addr {
+	unmappedAddr := addrPort.Addr().Unmap()
+	s.mappingMutex.Lock()
+	defer s.mappingMutex.Unlock()
+	if addrPort.Port() != 0 {
+		if entry, ok := s.targetPortToOrigin.Get(netip.AddrPortFrom(unmappedAddr, addrPort.Port())); ok {
+			if entry.ambiguous {
+				return unmappedAddr
+			}
+			if entry.origin.IsValid() {
+				return entry.origin
+			}
+		}
 	}
+	if entry, ok := s.targetToOrigin.Get(unmappedAddr); ok && !entry.ambiguous && entry.origin.IsValid() {
+		return entry.origin
+	}
+	return unmappedAddr
 }
 
 func (s *packetSender) RestoreReadFrom(addr netip.Addr) netip.Addr {
-	s.mappingMutex.RLock()
-	defer s.mappingMutex.RUnlock()
-	if originAddr := s.targetToOrigin[addr]; originAddr.IsValid() {
-		return originAddr
+	unmapped := addr.Unmap()
+	s.mappingMutex.Lock()
+	defer s.mappingMutex.Unlock()
+	if entry, ok := s.targetToOrigin.Get(unmapped); ok && !entry.ambiguous && entry.origin.IsValid() {
+		return entry.origin
 	}
 	return addr
 }
@@ -68,11 +156,14 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 
 	var addr *net.UDPAddr
 
-	s.mappingMutex.RLock()
-	targetAddr := s.originToTarget[metadata.String()]
-	s.mappingMutex.RUnlock()
+	s.mappingMutex.Lock()
+	targetAddr, ok := s.originToTarget.Get(metadata.String())
+	if ok && targetAddr.IsValid() {
+		s.recordReverseMappingLocked(metadata.DstIP, targetAddr, metadata.DstPort)
+	}
+	s.mappingMutex.Unlock()
 
-	if targetAddr.IsValid() {
+	if ok && targetAddr.IsValid() {
 		addr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(targetAddr, metadata.DstPort))
 	}
 
@@ -193,7 +284,13 @@ func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSen
 		fromAddr := fromAddrPort.Addr().Unmap()
 
 		// restore DestinationNAT
-		fromAddr = sender.RestoreReadFrom(fromAddr).Unmap()
+		if portAware, ok := sender.(interface {
+			RestoreReadFromAddrPort(netip.AddrPort) netip.Addr
+		}); ok {
+			fromAddr = portAware.RestoreReadFromAddrPort(fromAddrPort).Unmap()
+		} else {
+			fromAddr = sender.RestoreReadFrom(fromAddr).Unmap()
+		}
 
 		fromAddrPort = netip.AddrPortFrom(fromAddr, fromAddrPort.Port())
 

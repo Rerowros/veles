@@ -65,13 +65,14 @@ go build -tags with_gvisor -trimpath -ldflags "-s -w" -o veles .
 
 ## Авторы и лицензия
 
-Veles выпускается под лицензией [GPL-3.0](LICENSE), как и Mihomo. Это изменённая версия Mihomo v1.19.34, изменения от 4, 10, 11, 14, 20 и 21 ноября 2026 года. Проект не связан с MetaCubeX и XTLS, ошибки этой сборки не надо отправлять авторам Mihomo.
+Veles выпускается под лицензией [GPL-3.0](LICENSE), как и Mihomo. Это изменённая версия Mihomo v1.19.34, изменения от 4, 10, 11, 14, 20, 21 ноября и 1 декабря 2026 года. Проект не связан с MetaCubeX и XTLS, ошибки этой сборки не надо отправлять авторам Mihomo.
 
 Спасибо проектам, код которых здесь использован:
 
 - [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo): основа ядра;
 - [XTLS/Xray-core](https://github.com/XTLS/Xray-core), лицензия MPL-2.0: транспорт xdrive (P9), подробнее в [NOTICE](transport/xdrive/NOTICE.md), и образец для нарезки ClientHello (P19);
-- [legiz-ru/Prizrak-Core](https://github.com/legiz-ru/Prizrak-Core): P1 и P15, автор Jolymmiles;
+- [legiz-ru/Prizrak-Core](https://github.com/legiz-ru/Prizrak-Core): P1, P15, P38 (снимки Firefox) и P40, автор Jolymmiles;
 - [Nemu-x/ClashFest](https://github.com/Nemu-x/ClashFest): идея P6;
-- [getmikan/Citrus](https://github.com/getmikan/Citrus): части P8 и P10, P12, P13, P14, P16 и P17;
+- [Nemu-x/SlothClash](https://github.com/Nemu-x/SlothClash): P37, P38, P39 и P41;
+- [getmikan/Citrus](https://github.com/getmikan/Citrus): части P8 и P10, P12, P13, P14, P16, P17 и P39;
 - [refraction-networking/utls](https://github.com/refraction-networking/utls) и [metacubex/utls](https://github.com/metacubex/utls): отпечатки TLS.

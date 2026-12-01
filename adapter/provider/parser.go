@@ -10,6 +10,7 @@ import (
 	"github.com/metacubex/mihomo/component/resource"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/log"
 )
 
 var (
@@ -63,12 +64,19 @@ func ParseProxyProvider(name string, mapping map[string]any, tunnel C.Tunnel) (P
 
 	var hcInterval uint
 	if schema.HealthCheck.Enable {
-		if schema.HealthCheck.Interval == 0 {
+		if schema.HealthCheck.Interval < 0 {
+			log.Warnln("Proxy provider [%s] has negative health-check interval %d; defaulting to 300s", name, schema.HealthCheck.Interval)
+			schema.HealthCheck.Interval = 300
+		} else if schema.HealthCheck.Interval == 0 {
 			schema.HealthCheck.Interval = 300
 		}
 		hcInterval = uint(schema.HealthCheck.Interval)
 	}
-	hc := NewHealthCheck([]C.Proxy{}, schema.HealthCheck.URL, uint(schema.HealthCheck.TestTimeout), hcInterval, schema.HealthCheck.Lazy, expectedStatus)
+	var hcTimeout uint
+	if schema.HealthCheck.TestTimeout > 0 {
+		hcTimeout = uint(schema.HealthCheck.TestTimeout)
+	}
+	hc := NewHealthCheck([]C.Proxy{}, schema.HealthCheck.URL, hcTimeout, hcInterval, schema.HealthCheck.Lazy, expectedStatus)
 
 	parser, err := NewProxiesParser(name, tunnel, schema.Filter, schema.ExcludeFilter, schema.ExcludeType, schema.DialerProxy, schema.Override, schema.AgeSecretKey)
 	if err != nil {
