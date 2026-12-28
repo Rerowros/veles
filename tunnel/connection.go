@@ -84,15 +84,16 @@ func (s *packetSender) recordReverseMappingLocked(originAddr netip.Addr, targetA
 	unmappedTarget := targetAddr.Unmap()
 	unmappedOrigin := originAddr.Unmap()
 	if dstPort != 0 {
+		// Same (target, port) reached via several origins: the first mapping
+		// wins, as upstream does, so replies keep flowing to one of them
+		// instead of being returned from the bare target and breaking all.
 		ap := netip.AddrPortFrom(unmappedTarget, dstPort)
-		if prev, ok := s.targetPortToOrigin.Get(ap); ok {
-			if prev.ambiguous || (prev.origin.IsValid() && prev.origin != unmappedOrigin) {
-				s.targetPortToOrigin.Set(ap, reverseTargetEntry{ambiguous: true})
-			}
-		} else {
+		if prev, ok := s.targetPortToOrigin.Get(ap); !ok || !prev.origin.IsValid() {
 			s.targetPortToOrigin.Set(ap, reverseTargetEntry{origin: unmappedOrigin})
 		}
 	}
+	// IP-only lookups (unknown reply port, non port-aware callers) refuse to
+	// guess between different origins and fall back to the target address.
 	if prev, ok := s.targetToOrigin.Get(unmappedTarget); ok {
 		if prev.ambiguous || (prev.origin.IsValid() && prev.origin != unmappedOrigin) {
 			s.targetToOrigin.Set(unmappedTarget, reverseTargetEntry{ambiguous: true})
@@ -125,13 +126,8 @@ func (s *packetSender) RestoreReadFromAddrPort(addrPort netip.AddrPort) netip.Ad
 	s.mappingMutex.Lock()
 	defer s.mappingMutex.Unlock()
 	if addrPort.Port() != 0 {
-		if entry, ok := s.targetPortToOrigin.Get(netip.AddrPortFrom(unmappedAddr, addrPort.Port())); ok {
-			if entry.ambiguous {
-				return unmappedAddr
-			}
-			if entry.origin.IsValid() {
-				return entry.origin
-			}
+		if entry, ok := s.targetPortToOrigin.Get(netip.AddrPortFrom(unmappedAddr, addrPort.Port())); ok && entry.origin.IsValid() {
+			return entry.origin
 		}
 	}
 	if entry, ok := s.targetToOrigin.Get(unmappedAddr); ok && !entry.ambiguous && entry.origin.IsValid() {

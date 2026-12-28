@@ -59,3 +59,14 @@ func TestVelesParseProxyFragmentOpts(t *testing.T) {
 	require.NoError(t, err)
 	_ = v.Close()
 }
+
+// P42/P22: an XHTTP proxy with sc-max-each-post-bytes "0-1000000" (accepted by
+// Xray, servers read only Max) must still parse instead of failing the profile.
+func TestVelesParseProxyXHTTPZeroMinPostBytes(t *testing.T) {
+	m := velesVlessMapping(nil)
+	m["network"] = "xhttp"
+	m["xhttp-opts"] = map[string]any{"path": "/", "mode": "packet-up", "sc-max-each-post-bytes": "0-1000000"}
+	p, err := ParseProxy(m)
+	require.NoError(t, err)
+	_ = p.Close()
+}

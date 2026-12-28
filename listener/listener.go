@@ -635,6 +635,9 @@ func PatchInboundListeners(newListenerMap map[string]C.InboundListener, tunnel C
 		if oldListener, ok := inboundListeners[name]; ok {
 			if !oldListener.Config().Equal(newListener.Config()) {
 				_ = oldListener.Close()
+				// Not kept while closed: if the new one fails to listen, going back to the old
+				// config must start it again instead of finding an equal one here.
+				delete(inboundListeners, name)
 			} else {
 				continue
 			}

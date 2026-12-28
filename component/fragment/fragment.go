@@ -13,6 +13,13 @@
 //   - packets "N-M": writes number N..M of the connection are cut into raw
 //     pieces of `length` bytes (TCP segments, no re-framing), with a pause
 //     between pieces.
+//   - packets "sni" (P56, not in Xray): the ClientHello is cut once,
+//     in the middle of the registered name of the SNI. `method` says how the
+//     two parts leave, `tls-record` also puts them in two TLS records. See
+//     desync.go.
+//
+// A ClientHello that arrives in several writes (a post-quantum one is larger
+// than one TCP segment) is collected first (P56).
 //
 // Everything after that is passed through untouched.
 package fragment
@@ -49,6 +56,14 @@ type Options struct {
 	Length   string `proxy:"length,omitempty"`
 	Delay    string `proxy:"delay,omitempty"`
 	MaxSplit string `proxy:"max-split,omitempty"`
+
+	// P56, for packets "sni" only
+	Method    string `proxy:"method,omitempty"`
+	TLSRecord bool   `proxy:"tls-record,omitempty"`
+
+	// P67, for method "fake" only
+	FakeTTL  int    `proxy:"fake-ttl,omitempty"`  // hop limit of the fake; 0 measures the way to the server
+	FakeName string `proxy:"fake-name,omitempty"` // the name in the fake ClientHello
 }
 
 type rng struct{ min, max int }
@@ -93,6 +108,11 @@ type Config struct {
 	length    rng
 	delay     rng
 	maxSplit  rng
+	sni       bool
+	method    method
+	tlsRecord bool
+	fakeTTL   int
+	fakeName  string
 }
 
 // Parse returns nil, nil when the block is empty (fragmentation off).
@@ -104,6 +124,8 @@ func (o Options) Parse() (*Config, error) {
 	switch p := strings.ToLower(strings.TrimSpace(o.Packets)); p {
 	case "", "tlshello":
 		c.tlsHello = true
+	case "sni":
+		c.tlsHello, c.sni, c.tlsRecord = true, true, o.TLSRecord
 	default:
 		r, err := parseRange("packets", p, "")
 		if err != nil {
@@ -115,6 +137,21 @@ func (o Options) Parse() (*Config, error) {
 		c.packetsLo, c.packetsHi = r.min, r.max
 	}
 	var err error
+	if !c.sni && (o.Method != "" || o.TLSRecord) {
+		return nil, errors.New(`fragment-opts: method and tls-record need packets "sni"`)
+	}
+	if c.method, err = parseMethod(o.Method); err != nil {
+		return nil, err
+	}
+	if c.method != methodFake && (o.FakeTTL != 0 || o.FakeName != "") {
+		return nil, errors.New(`fragment-opts: fake-ttl and fake-name need method "fake"`)
+	}
+	if o.FakeTTL < 0 || o.FakeTTL > 255 || len(o.FakeName) > 253 {
+		return nil, errors.New("fragment-opts: want fake-ttl 0-255 and fake-name up to 253 bytes")
+	}
+	if c.fakeTTL, c.fakeName = o.FakeTTL, o.FakeName; c.fakeName == "" {
+		c.fakeName = defaultFakeName
+	}
 	if c.length, err = parseRange("length", o.Length, "10-20"); err != nil {
 		return nil, err
 	}
@@ -149,6 +186,10 @@ type Conn struct {
 	config *Config
 	count  int
 	done   bool
+	hello  []byte // the start of a ClientHello that is not whole yet
+
+	room   func() int // P67: a hop limit that ends before the server, 0 if there is none
+	strict bool       // P67: fail when the method can't be used instead of sending a plain split
 }
 
 func (c *Conn) Write(p []byte) (int, error) {
@@ -158,13 +199,32 @@ func (c *Conn) Write(p []byte) (int, error) {
 	c.count++
 	cfg := c.config
 	if cfg.tlsHello {
-		c.done = true
-		if c.count == 1 {
-			if recordLen, ok := clientHelloRecordLen(p); ok {
-				return c.writeHello(p, recordLen)
-			}
+		held, data := len(c.hello), p
+		if held > 0 {
+			c.hello = append(c.hello, p...)
+			data = c.hello
 		}
-		return c.Conn.Write(p)
+		if clientHelloIncomplete(data) {
+			// The peer can't answer half a record, so holding it can't stall the handshake.
+			if held == 0 {
+				c.hello = append(make([]byte, 0, 2048), p...)
+			}
+			return len(p), nil
+		}
+		c.done, c.hello = true, nil
+		var n int
+		var err error
+		if recordLen, ok := clientHelloRecordLen(data); !ok {
+			n, err = c.Conn.Write(data)
+		} else if cfg.sni {
+			n, err = c.writeSNI(data, recordLen)
+		} else {
+			n, err = c.writeHello(data, recordLen)
+		}
+		if n -= held; n < 0 {
+			n = 0
+		}
+		return n, err
 	}
 	if c.count >= cfg.packetsHi {
 		c.done = true
@@ -186,6 +246,19 @@ func clientHelloRecordLen(p []byte) (int, bool) {
 		return 0, false
 	}
 	return recordHeaderLen + n, true
+}
+
+// clientHelloIncomplete reports whether p is the start of a ClientHello record
+// whose end has not arrived yet.
+func clientHelloIncomplete(p []byte) bool {
+	if len(p) == 0 || p[0] != recordTypeHandshake || len(p) > 1 && p[1] != 3 {
+		return false
+	}
+	if len(p) <= recordHeaderLen {
+		return true
+	}
+	n := int(p[3])<<8 | int(p[4])
+	return p[5] == handshakeClientHello && n <= maxTLSPlaintextLength && len(p) < recordHeaderLen+n
 }
 
 func (c *Conn) writeHello(p []byte, recordLen int) (int, error) {
@@ -259,24 +332,57 @@ func (c *Conn) WriterReplaceable() bool { return c.done }
 
 var _ N.ReaderWithUpstream = (*Conn)(nil)
 
+// TTLDialer returns the same dialer with a hop limit for its connections.
+type TTLDialer func(ttl int) C.Dialer
+
 // Dialer wraps the TCP connections of a proxy dialer. UDP is untouched.
 type Dialer struct {
 	C.Dialer
 	Config *Config
+	WayTo  TTLDialer // nil: the way to the server can't be measured
 }
 
 // NewDialer returns d as is when the config is nil (fragmentation off).
-func NewDialer(d C.Dialer, c *Config) C.Dialer {
+func NewDialer(d C.Dialer, c *Config, wayTo TTLDialer) C.Dialer {
 	if c == nil {
 		return d
 	}
-	return Dialer{Dialer: d, Config: c}
+	return Dialer{Dialer: d, Config: c, WayTo: wayTo}
 }
 
 func (d Dialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	start := time.Now()
 	conn, err := d.Dialer.DialContext(ctx, network, address)
 	if err != nil || !strings.HasPrefix(network, "tcp") {
 		return conn, err
 	}
-	return NewConn(conn, d.Config), nil
+	return d.wrap(conn, network, time.Since(start)), nil
+}
+
+func (d Dialer) wrap(conn net.Conn, network string, dialed time.Duration) *Conn {
+	c := &Conn{Conn: conn, config: d.Config}
+	if d.Config.method == methodFake && d.Config.fakeTTL == 0 && d.WayTo != nil {
+		c.room = func() int { return d.room(conn, network, dialed) }
+	}
+	return c
+}
+
+func (d Dialer) room(conn net.Conn, network string, dialed time.Duration) int {
+	remote, ok := conn.RemoteAddr().(*net.TCPAddr)
+	if !ok {
+		return 0
+	}
+	local, _ := conn.LocalAddr().(*net.TCPAddr)
+	if local == nil {
+		local = &net.TCPAddr{}
+	}
+	return roomFor(NetworkName(local.IP), remote.IP, func() int {
+		wait := 2*dialed + 100*time.Millisecond
+		if wait > time.Second {
+			wait = time.Second
+		}
+		return measureRoom(context.Background(), func(ctx context.Context, ttl int) (net.Conn, error) {
+			return d.WayTo(ttl).DialContext(ctx, network, remote.String())
+		}, wait)
+	})
 }

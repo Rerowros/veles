@@ -235,7 +235,14 @@ func specHasPSKExtension(exts []utls.TLSExtension) bool {
 // uClient is utls.UClient that also knows the profiles defined in this
 // package. Every utls client in the core must be created through it (or
 // through UClient): utls.UClient fails to build a hello for HelloChrome155.
-func uClient(c net.Conn, config *utls.Config, fingerprint UClientHelloID) *UConn {
+func uClient(c net.Conn, config *utls.Config, fingerprint UClientHelloID) *utls.UConn {
+	if config != nil {
+		// P79: Go starts a connection with small TLS records (1203 bytes on the
+		// wire, then 2389, 3575...) and browsers never do: they fill records up
+		// to 16 KB from the first one. A copy, the caller's config may be shared.
+		config = config.Clone()
+		config.DynamicRecordSizingDisabled = true
+	}
 	if fingerprint == HelloChrome155 || fingerprint == HelloFirefox156 || fingerprint == HelloFirefox160 || isUpstreamBiasedShuffleProfile(fingerprint) {
 		spec, specErr := fingerprintSpec(fingerprint)
 		if specErr == nil {

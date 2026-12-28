@@ -20,8 +20,15 @@ func TestMixedHandshakeTimeoutSilentClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	done := make(chan struct{})
+	// Cleanup runs in reverse: the client closes first, then this waits for
+	// the handler, so it does not read HandshakeTimeout after the restore.
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-done
+	})
 	go func() {
+		defer close(done)
 		c, err := ln.Accept()
 		if err != nil {
 			return
@@ -32,7 +39,7 @@ func TestMixedHandshakeTimeoutSilentClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
+	t.Cleanup(func() { _ = client.Close() })
 
 	_ = client.SetReadDeadline(time.Now().Add(3 * time.Second))
 	_, err = io.Copy(io.Discard, client)

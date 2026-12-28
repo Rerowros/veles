@@ -247,7 +247,6 @@ func TestVelesFragmentTLSHelloIgnoresOtherData(t *testing.T) {
 	for _, first := range [][]byte{
 		[]byte("GET / HTTP/1.1\r\n\r\n"),
 		{22, 3, 1, 0, 10, 2, 0, 0, 6, 0, 0, 0, 0, 0, 0}, // handshake, but ServerHello
-		{22, 3, 1, 0, 200, 1, 0, 0, 1},                  // truncated record
 		{0, 1, 2, 3, 4, 5, 6},
 	} {
 		client, server := net.Pipe()

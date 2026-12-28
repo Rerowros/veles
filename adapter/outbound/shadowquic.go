@@ -153,7 +153,7 @@ func NewShadowQuic(option ShadowQuicOption) (*ShadowQuic, error) {
 		quicConfig.MaxStreamReceiveWindow = tuic.DefaultStreamReceiveWindow
 	}
 	if option.ReceiveWindow == 0 {
-		quicConfig.InitialConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow / 10
+		quicConfig.InitialConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow // P61
 		quicConfig.MaxConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow
 	}
 	capQUICReceiveWindowFields(&quicConfig.InitialStreamReceiveWindow, &quicConfig.MaxStreamReceiveWindow,

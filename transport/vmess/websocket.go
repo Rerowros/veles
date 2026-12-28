@@ -20,6 +20,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/buf"
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/component/dialreport"
 	"github.com/metacubex/mihomo/component/ech"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	"github.com/metacubex/mihomo/log"
@@ -28,8 +29,21 @@ import (
 	"github.com/gobwas/ws/wsutil"
 	"github.com/metacubex/http"
 	"github.com/metacubex/randv2"
+	"github.com/metacubex/sing/common/network"
 	"github.com/metacubex/tls"
 )
+
+// maxFrameHeaderLen is a frame header with a 64-bit length and a mask key.
+const maxFrameHeaderLen = 14
+
+// closeFrame is the whole close frame, for a single write (P80). A client
+// sends it without a status code, as a page calling close() does.
+func closeFrame(state ws.State) []byte {
+	if state.ClientSide() {
+		return ws.MustCompileFrame(ws.MaskFrame(ws.NewCloseFrame(nil)))
+	}
+	return ws.MustCompileFrame(ws.NewCloseFrame(ws.NewCloseFrameBody(ws.StatusNormalClosure, "")))
+}
 
 type websocketConn struct {
 	net.Conn
@@ -110,10 +124,16 @@ func (wsc *websocketConn) Read(b []byte) (n int, err error) {
 
 // Write implements io.Writer.
 func (wsc *websocketConn) Write(b []byte) (n int, err error) {
-	wsc.writeMu.Lock()
-	err = wsutil.WriteMessage(wsc.Conn, wsc.state, ws.OpBinary, b)
-	wsc.writeMu.Unlock()
-	if err != nil {
+	// P80: wsutil.WriteMessage writes the frame header and the payload apart,
+	// which over TLS is a separate 25-byte record before every frame. Chrome
+	// sends a frame in one piece.
+	buffer := buf.NewSize(maxFrameHeaderLen + len(b))
+	buffer.Resize(maxFrameHeaderLen, 0)
+	if _, err = buffer.Write(b); err != nil {
+		buffer.Release()
+		return
+	}
+	if err = wsc.WriteBuffer(buffer); err != nil {
 		return
 	}
 	n = len(b)
@@ -170,7 +190,7 @@ func (wsc *websocketConn) WriteBuffer(buffer *buf.Buffer) error {
 }
 
 func (wsc *websocketConn) FrontHeadroom() int {
-	return 14
+	return maxFrameHeaderLen
 }
 
 func (wsc *websocketConn) Upstream() any {
@@ -183,12 +203,25 @@ func (wsc *websocketConn) Close() error {
 	// immediately so Close never deadlocks and never interleaves a frame.
 	if wsc.writeMu.TryLock() {
 		_ = wsc.Conn.SetWriteDeadline(time.Now().Add(time.Second * 5))
-		_ = wsutil.WriteMessage(wsc.Conn, wsc.state, ws.OpClose, ws.NewCloseFrameBody(ws.StatusNormalClosure, ""))
+		_, _ = wsc.Conn.Write(closeFrame(wsc.state))
 		wsc.writeMu.Unlock()
 	}
 	_ = wsc.Conn.Close()
 	return nil
 }
+
+// CloseWrite keeps a client from ending the TLS under the WebSocket (patch
+// P86): the relay found CloseWrite of the TLS connection through Upstream, the
+// server took the end of TLS for a broken WebSocket and dropped the answer.
+func (wsc *websocketConn) CloseWrite() error {
+	if wsc.state.ServerSide() {
+		return network.CloseWrite(wsc.Conn)
+	}
+	return N.ErrNoHalfClose
+}
+
+// CloseWrite is the same for the client that dials with the first bytes.
+func (wsedc *websocketWithEarlyDataConn) CloseWrite() error { return N.ErrNoHalfClose }
 
 func (wsedc *websocketWithEarlyDataConn) dialLocked(earlyData []byte) (int, error) {
 	base64DataBuf := &bytes.Buffer{}
@@ -401,7 +434,7 @@ func (wsedc *websocketWithEarlyDataConn) SetWriteDeadline(t time.Time) error {
 }
 
 func (wsedc *websocketWithEarlyDataConn) FrontHeadroom() int {
-	return 14
+	return maxFrameHeaderLen
 }
 
 func (wsedc *websocketWithEarlyDataConn) Upstream() any {
@@ -479,6 +512,7 @@ func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig,
 			if err != nil {
 				return nil, err
 			}
+			tlsConfig.KeyLogWriter = dialreport.HandshakeLog(ctx) // P91
 			tlsConn := tlsC.UClient(conn, tlsConfig, clientFingerprint)
 			if err = tlsC.BuildWebsocketHandshakeState(tlsConn); err != nil {
 				return nil, fmt.Errorf("parse url %s error: %w", c.Path, err)
@@ -487,11 +521,16 @@ func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig,
 			if err != nil {
 				return nil, err
 			}
+			tlsC.ReleaseHandshakeState(tlsConn)
 			conn = tlsConn
 		} else {
 			err = c.ECHConfig.ClientHandle(ctx, config)
 			if err != nil {
 				return nil, err
+			}
+			if keyLog := dialreport.HandshakeLog(ctx); keyLog != nil { // P91
+				config = config.Clone() // the caller may use it again
+				config.KeyLogWriter = keyLog
 			}
 			tlsConn := tls.Client(conn, config)
 			err = tlsConn.HandshakeContext(ctx)
@@ -548,7 +587,11 @@ func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig,
 		defer done(&err)
 	}
 
-	err = request.Write(conn)
+	if browser := upgradeBrowser(c.ClientFingerprint); browser != "" {
+		err = writeBrowserUpgrade(conn, request, browser, c.TLS)
+	} else {
+		err = request.Write(conn)
+	}
 	if err != nil {
 		return nil, err
 	}

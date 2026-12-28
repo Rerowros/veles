@@ -12,13 +12,28 @@ import (
 
 // The Chrome version generator will suffer from deviation of a normal distribution.
 
+// P82: since September 2026 Chrome and Firefox both ship every two weeks, with
+// a pause around New Year. The old formulas counted 35 and 30 days per version
+// and by 2026-12-27 named Chrome 149-152 and Firefox 154-156, while 159 and 162
+// were current and the TLS hellos were those of Chrome 155 and Firefox 160.
+// 15 days per version keeps the guess from getting ahead of a real release.
+const browserReleaseDays = 15
+
+// browserVersion guesses the version of an updated browser: release came out on
+// released, the next ones follow every browserReleaseDays, and a user gets one
+// 3 to 24 days late. It never goes below oldest, the version of the TLS hello
+// that travels with this User-Agent.
+func browserVersion(now, released time.Time, release, oldest int, random float64) int {
+	days := now.Sub(released).Hours()/24 - 3 - random*random*21
+	version := release + int(math.Floor(days/browserReleaseDays))
+	if version < oldest {
+		return oldest
+	}
+	return version
+}
+
 func ChromeVersion() int {
-	// Start from Chrome 144, released on 2026.1.13.
-	var startVersion int = 144
-	var timeStart int64 = time.Date(2026, 1, 13, 0, 0, 0, 0, time.UTC).Unix() / 86400
-	var timeCurrent int64 = time.Now().Unix() / 86400
-	var timeDiff int = int((timeCurrent - timeStart - 35)) - int(math.Floor(math.Pow(randv2.Float64(), 2)*105))
-	return startVersion + (timeDiff / 35) // It's 31.15 currently.
+	return browserVersion(time.Now(), time.Date(2027, 1, 5, 0, 0, 0, 0, time.UTC), 160, 155, randv2.Float64())
 }
 
 var safariMinorMap [25]int = [25]int{0, 0, 0, 1, 1,
@@ -36,11 +51,7 @@ func CurlVersion() string {
 	return "8." + strconv.Itoa(minorValue) + ".0"
 }
 func FirefoxVersion() int {
-	// Firefox 128 ESR was released on 09/07/2023.
-	var timeCurrent int64 = time.Now().Unix() / 86400
-	var timeStart int64 = time.Date(2024, 7, 29, 0, 0, 0, 0, time.UTC).Unix() / 86400
-	var timeDiff = timeCurrent - timeStart - 25 - int64(math.Floor(math.Pow(randv2.Float64(), 2)*50))
-	return int(timeDiff/30) + 128
+	return browserVersion(time.Now(), time.Date(2027, 1, 8, 0, 0, 0, 0, time.UTC), 163, 160, randv2.Float64())
 }
 func SafariVersion() string {
 	var anchoredTime time.Time = time.Now()
@@ -140,8 +151,7 @@ func applyMasqueradedHeaders(header http.Header, browser string, variant string)
 		header.Set("Accept-Language", "en-US,en;q=0.9")
 	case "firefox":
 		header.Set("User-Agent", FirefoxUA)
-		header["DNT"] = []string{"1"}
-		header.Set("Accept-Language", "en-US,en;q=0.5")
+		header.Set("Accept-Language", "en-US,en;q=0.9") // Firefox 162; no DNT (P89)
 	case "safari":
 		header.Set("User-Agent", SafariUA)
 		header.Set("Accept-Language", "en-US,en;q=0.9")
@@ -207,8 +217,6 @@ func applyMasqueradedHeaders(header http.Header, browser string, variant string)
 			switch browser {
 			case "chrome", "edge":
 				header.Set("Priority", "u=1, i")
-			case "firefox":
-				header.Set("Priority", "u=4")
 			case "safari":
 				header.Set("Priority", "u=3, i")
 			}

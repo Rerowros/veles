@@ -50,6 +50,12 @@ func (c *Config) normalized() (params, error) {
 	if c == nil {
 		return params{}, fmt.Errorf("xdrive: empty config")
 	}
+	// A negative interval would panic in time.NewTicker, outside of any recover.
+	for _, d := range []time.Duration{c.FlushInterval, c.PollInterval, c.MaxPollInterval, c.HoleTimeout, c.SessionTTL} {
+		if d < 0 {
+			return params{}, fmt.Errorf("xdrive: negative interval %s", d)
+		}
+	}
 	p := params{
 		segmentBytes:    c.SegmentBytes,
 		flushInterval:   c.FlushInterval,

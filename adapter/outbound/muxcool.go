@@ -99,18 +99,24 @@ func (x *MuxCool) dialCarrier(ctx context.Context) (net.Conn, error) {
 		Host:    muxCoolDestination,
 		DstPort: muxCoolPort,
 	}
-	return x.ProxyAdapter.DialContext(ctx, metadata)
+	return dialCarrier(ctx, func(ctx context.Context) (net.Conn, error) { // P77
+		return x.ProxyAdapter.DialContext(ctx, metadata)
+	})
 }
 
 func (x *MuxCool) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
 	if metadata.NetWork != C.TCP {
 		return x.ProxyAdapter.DialContext(ctx, metadata)
 	}
+	ctx, opened := trackOpened(ctx) // P77
 	conn, err := x.pool.DialContext(ctx, metadata.String(), metadata.DstPort)
 	if err != nil {
 		return nil, err
 	}
-	return NewConn(conn, x), nil
+	if opened() {
+		return NewConn(conn, x), nil
+	}
+	return unproven(ctx, NewConn(conn, x)), nil
 }
 
 func (x *MuxCool) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {

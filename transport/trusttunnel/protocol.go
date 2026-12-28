@@ -8,12 +8,14 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/httputils"
+	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
 )
 
@@ -104,12 +106,15 @@ type httpConn struct {
 	httputils.NetAddr
 
 	// deadlines
-	deadline *time.Timer
+	readDeadline  N.OpDeadline
+	writeDeadline N.OpDeadline
 }
 
 func (h *httpConn) setup(body io.ReadCloser, err error) {
 	h.setupOnce.Do(func() {
-		h.body = body
+		if body != nil {
+			h.body = &deadlineBody{ReadCloser: body, deadline: &h.readDeadline}
+		}
 		h.createErr = err
 		close(h.created)
 	})
@@ -118,16 +123,35 @@ func (h *httpConn) setup(body io.ReadCloser, err error) {
 	}
 }
 
+// deadlineBody applies the read deadline of the conn.
+type deadlineBody struct {
+	io.ReadCloser
+	deadline *N.OpDeadline
+}
+
+func (b *deadlineBody) Read(p []byte) (int, error) {
+	if !b.deadline.Begin() {
+		return 0, os.ErrDeadlineExceeded
+	}
+	n, err := b.ReadCloser.Read(p)
+	return n, b.deadline.End(err)
+}
+
 func (h *httpConn) waitCreated() error {
+	if !h.readDeadline.Begin() {
+		return os.ErrDeadlineExceeded
+	}
 	<-h.created
 	if h.body != nil {
-		return nil
+		return h.readDeadline.End(nil)
 	}
-	return h.createErr
+	return h.readDeadline.End(h.createErr)
 }
 
 func (h *httpConn) Close() error {
 	var errorArr []error
+	h.readDeadline.Stop()
+	h.writeDeadline.Stop()
 	h.setup(nil, net.ErrClosed)
 	if closer, ok := h.writer.(io.Closer); ok {
 		errorArr = append(errorArr, closer.Close())
@@ -145,34 +169,33 @@ func (h *httpConn) Close() error {
 }
 
 func (h *httpConn) writeFlush(p []byte) (n int, err error) {
+	if !h.writeDeadline.Begin() {
+		return 0, os.ErrDeadlineExceeded
+	}
 	n, err = h.writer.Write(p)
 	if h.flusher != nil {
 		h.flusher.Flush()
 	}
-	return n, err
+	return n, h.writeDeadline.End(err)
 }
 
-func (h *httpConn) SetReadDeadline(t time.Time) error  { return h.SetDeadline(t) }
-func (h *httpConn) SetWriteDeadline(t time.Time) error { return h.SetDeadline(t) }
-
-func (h *httpConn) SetDeadline(t time.Time) error {
-	if t.IsZero() {
-		if h.deadline != nil {
-			h.deadline.Stop()
-			h.deadline = nil
-		}
-		return nil
-	}
-	d := time.Until(t)
-	if h.deadline != nil {
-		h.deadline.Reset(d)
-		return nil
-	}
-	h.deadline = time.AfterFunc(d, func() {
-		h.Close()
-	})
+func (h *httpConn) SetReadDeadline(t time.Time) error {
+	h.readDeadline.Set(t, h.abort)
 	return nil
 }
+
+func (h *httpConn) SetWriteDeadline(t time.Time) error {
+	h.writeDeadline.Set(t, h.abort)
+	return nil
+}
+
+func (h *httpConn) SetDeadline(t time.Time) error {
+	h.readDeadline.Set(t, h.abort)
+	h.writeDeadline.Set(t, h.abort)
+	return nil
+}
+
+func (h *httpConn) abort() { _ = h.Close() }
 
 var _ net.Conn = (*tcpConn)(nil)
 

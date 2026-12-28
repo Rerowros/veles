@@ -14,6 +14,7 @@ import (
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/dialreport"
 	"github.com/metacubex/mihomo/component/ech"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
@@ -103,31 +104,33 @@ type VlessOption struct {
 }
 
 type XHTTPOptions struct {
-	Path                 string                 `proxy:"path,omitempty"`
-	Host                 string                 `proxy:"host,omitempty"`
-	Mode                 string                 `proxy:"mode,omitempty"`
-	Headers              map[string]string      `proxy:"headers,omitempty"`
-	NoGRPCHeader         bool                   `proxy:"no-grpc-header,omitempty"`
-	XPaddingBytes        string                 `proxy:"x-padding-bytes,omitempty"`
-	XPaddingObfsMode     bool                   `proxy:"x-padding-obfs-mode,omitempty"`
-	XPaddingKey          string                 `proxy:"x-padding-key,omitempty"`
-	XPaddingHeader       string                 `proxy:"x-padding-header,omitempty"`
-	XPaddingPlacement    string                 `proxy:"x-padding-placement,omitempty"`
-	XPaddingMethod       string                 `proxy:"x-padding-method,omitempty"`
-	UplinkHTTPMethod     string                 `proxy:"uplink-http-method,omitempty"`
-	SessionPlacement     string                 `proxy:"session-placement,omitempty"`
-	SessionKey           string                 `proxy:"session-key,omitempty"`
-	SessionTable         string                 `proxy:"session-table,omitempty"`
-	SessionLength        string                 `proxy:"session-length,omitempty"`
-	SeqPlacement         string                 `proxy:"seq-placement,omitempty"`
-	SeqKey               string                 `proxy:"seq-key,omitempty"`
-	UplinkDataPlacement  string                 `proxy:"uplink-data-placement,omitempty"`
-	UplinkDataKey        string                 `proxy:"uplink-data-key,omitempty"`
-	UplinkChunkSize      string                 `proxy:"uplink-chunk-size,omitempty"`
-	ScMaxEachPostBytes   string                 `proxy:"sc-max-each-post-bytes,omitempty"`
-	ScMinPostsIntervalMs string                 `proxy:"sc-min-posts-interval-ms,omitempty"`
-	ReuseSettings        *XHTTPReuseSettings    `proxy:"reuse-settings,omitempty"` // aka XMUX
-	DownloadSettings     *XHTTPDownloadSettings `proxy:"download-settings,omitempty"`
+	Path                        string                 `proxy:"path,omitempty"`
+	Host                        string                 `proxy:"host,omitempty"`
+	Mode                        string                 `proxy:"mode,omitempty"`
+	Headers                     map[string]string      `proxy:"headers,omitempty"`
+	NoGRPCHeader                bool                   `proxy:"no-grpc-header,omitempty"`
+	XPaddingBytes               string                 `proxy:"x-padding-bytes,omitempty"`
+	XPaddingObfsMode            bool                   `proxy:"x-padding-obfs-mode,omitempty"`
+	XPaddingKey                 string                 `proxy:"x-padding-key,omitempty"`
+	XPaddingHeader              string                 `proxy:"x-padding-header,omitempty"`
+	XPaddingPlacement           string                 `proxy:"x-padding-placement,omitempty"`
+	XPaddingMethod              string                 `proxy:"x-padding-method,omitempty"`
+	UplinkHTTPMethod            string                 `proxy:"uplink-http-method,omitempty"`
+	SessionPlacement            string                 `proxy:"session-placement,omitempty"`
+	SessionKey                  string                 `proxy:"session-key,omitempty"`
+	SessionTable                string                 `proxy:"session-table,omitempty"`
+	SessionLength               string                 `proxy:"session-length,omitempty"`
+	SeqPlacement                string                 `proxy:"seq-placement,omitempty"`
+	SeqKey                      string                 `proxy:"seq-key,omitempty"`
+	UplinkDataPlacement         string                 `proxy:"uplink-data-placement,omitempty"`
+	UplinkDataKey               string                 `proxy:"uplink-data-key,omitempty"`
+	UplinkChunkSize             string                 `proxy:"uplink-chunk-size,omitempty"`
+	ScMaxEachPostBytes          string                 `proxy:"sc-max-each-post-bytes,omitempty"`
+	ScMinPostsIntervalMs        string                 `proxy:"sc-min-posts-interval-ms,omitempty"`
+	ScMaxConcurrentPosts        string                 `proxy:"sc-max-concurrent-posts,omitempty"` // P110
+	MaxReceiveBufferPerStream   int                    `proxy:"max-receive-buffer-per-stream,omitempty"`
+	ReuseSettings               *XHTTPReuseSettings    `proxy:"reuse-settings,omitempty"` // aka XMUX
+	DownloadSettings            *XHTTPDownloadSettings `proxy:"download-settings,omitempty"`
 }
 
 // XDriveOptions configures the xdrive transport: a byte stream split into
@@ -178,10 +181,11 @@ type XHTTPReuseSettings struct {
 
 type XHTTPDownloadSettings struct {
 	// xhttp part
-	Path          *string             `proxy:"path,omitempty"`
-	Host          *string             `proxy:"host,omitempty"`
-	Headers       *map[string]string  `proxy:"headers,omitempty"`
-	ReuseSettings *XHTTPReuseSettings `proxy:"reuse-settings,omitempty"` // aka XMUX
+	Path                      *string             `proxy:"path,omitempty"`
+	Host                      *string             `proxy:"host,omitempty"`
+	Headers                   *map[string]string  `proxy:"headers,omitempty"`
+	ReuseSettings             *XHTTPReuseSettings `proxy:"reuse-settings,omitempty"` // aka XMUX
+	MaxReceiveBufferPerStream *int                `proxy:"max-receive-buffer-per-stream,omitempty"`
 	// proxy part
 	Server            *string           `proxy:"server,omitempty"`
 	Port              *int              `proxy:"port,omitempty"`
@@ -401,9 +405,20 @@ func (v *Vless) dialContext(ctx context.Context) (c net.Conn, err error) {
 	return v.dialer.DialContext(ctx, "tcp", v.addr)
 }
 
+// answersLate reports a transport whose dial proves nothing (P77). gRPC returns before it has
+// connected. XHTTP with download-settings has two servers and hears only the one it
+// downloads from; the first byte of the site shows that the upload got through too.
+func (v *Vless) answersLate() bool {
+	return v.option.Network == "grpc" || v.option.Network == "xhttp" && v.option.XHTTPOpts.DownloadSettings != nil
+}
+
 // DialContext implements C.ProxyAdapter
 func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
-	c, err := v.dialContext(ctx)
+	dialCtx, late := ctx, v.answersLate()
+	if late {
+		dialCtx = dialreport.Hide(ctx)
+	}
+	c, err := v.dialContext(dialCtx)
 	if err != nil {
 		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
 	}
@@ -414,6 +429,9 @@ func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn
 	c, err = v.StreamConnContext(ctx, c, metadata)
 	if err != nil {
 		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+	}
+	if late {
+		return unproven(ctx, NewConn(c, v)), nil
 	}
 	return NewConn(c, v), err
 }
@@ -705,6 +723,10 @@ func NewVless(option VlessOption) (*Vless, error) {
 			}
 		}
 
+		h2ReceiveWindow := option.XHTTPOpts.MaxReceiveBufferPerStream
+		if h2ReceiveWindow < 0 || int64(h2ReceiveWindow) > 1<<31-1 {
+			return nil, fmt.Errorf("xhttp max-receive-buffer-per-stream must be between 0 and 2147483647 bytes")
+		}
 		var hKeepAlivePeriod time.Duration
 
 		var reuseCfg *xhttp.ReuseConfig
@@ -743,7 +765,12 @@ func NewVless(option VlessOption) (*Vless, error) {
 			UplinkChunkSize:      v.option.XHTTPOpts.UplinkChunkSize,
 			ScMaxEachPostBytes:   v.option.XHTTPOpts.ScMaxEachPostBytes,
 			ScMinPostsIntervalMs: v.option.XHTTPOpts.ScMinPostsIntervalMs,
+			ScMaxConcurrentPosts: v.option.XHTTPOpts.ScMaxConcurrentPosts,
 			ReuseConfig:          reuseCfg,
+		}
+		look, userAgent := xhttp.LookOf(v.option.ClientFingerprint, v.realityConfig != nil) // P89
+		if !xhttp.OnlyH3(v.option.ALPN) {
+			cfg.UserAgent = userAgent
 		}
 
 		makeTransport := func() http.RoundTripper {
@@ -790,6 +817,8 @@ func NewVless(option VlessOption) (*Vless, error) {
 				},
 				v.option.ALPN,
 				hKeepAlivePeriod,
+				h2ReceiveWindow,
+				look,
 			)
 		}
 		var makeDownloadTransport func() http.RoundTripper
@@ -884,6 +913,10 @@ func NewVless(option VlessOption) (*Vless, error) {
 			}
 
 			downloadHKeepAlivePeriod := hKeepAlivePeriod
+			downloadH2ReceiveWindow := lo.FromPtrOr(ds.MaxReceiveBufferPerStream, h2ReceiveWindow)
+			if downloadH2ReceiveWindow < 0 || int64(downloadH2ReceiveWindow) > 1<<31-1 {
+				return nil, fmt.Errorf("xhttp download-settings.max-receive-buffer-per-stream must be between 0 and 2147483647 bytes")
+			}
 
 			downloadCfg := *cfg // make a copy
 			downloadCfg.Host = downloadHost
@@ -899,6 +932,12 @@ func NewVless(option VlessOption) (*Vless, error) {
 					HMaxReusableSecs: ds.ReuseSettings.HMaxReusableSecs,
 				}
 				downloadHKeepAlivePeriod = time.Duration(ds.ReuseSettings.HKeepAlivePeriod) * time.Second
+			}
+
+			downloadLook, downloadUserAgent := xhttp.LookOf(downloadClientFingerprint, downloadRealityCfg != nil)
+			downloadCfg.UserAgent = ""
+			if !xhttp.OnlyH3(downloadALPN) {
+				downloadCfg.UserAgent = downloadUserAgent
 			}
 
 			cfg.DownloadConfig = &downloadCfg
@@ -978,6 +1017,8 @@ func NewVless(option VlessOption) (*Vless, error) {
 					},
 					downloadALPN,
 					downloadHKeepAlivePeriod,
+					downloadH2ReceiveWindow,
+					downloadLook,
 				)
 			}
 		}

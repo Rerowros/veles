@@ -2,7 +2,6 @@ package mux
 
 import (
 	"encoding/binary"
-	"io"
 	"net"
 	"sync"
 
@@ -129,10 +128,7 @@ func (c *serverPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) 
 	if err != nil {
 		return
 	}
-	if cap(p) < int(length) {
-		return 0, nil, io.ErrShortBuffer
-	}
-	n, err = io.ReadFull(c.ExtendedConn, p[:length])
+	n, err = readDatagram(c.ExtendedConn, p, int(length))
 	return
 }
 
@@ -204,10 +200,7 @@ func (c *serverPacketAddrConn) ReadFrom(p []byte) (n int, addr net.Addr, err err
 	if err != nil {
 		return
 	}
-	if cap(p) < int(length) {
-		return 0, nil, io.ErrShortBuffer
-	}
-	n, err = io.ReadFull(c.ExtendedConn, p[:length])
+	n, err = readDatagram(c.ExtendedConn, p, int(length))
 	return
 }
 

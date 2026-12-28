@@ -71,11 +71,15 @@ type TuicOption struct {
 
 // DialContext implements C.ProxyAdapter
 func (t *Tuic) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+	ctx, opened := trackOpened(ctx) // P77
 	conn, err := t.client.DialContext(ctx, metadata)
 	if err != nil {
 		return nil, err
 	}
-	return NewConn(conn, t), err
+	if opened() {
+		return NewConn(conn, t), nil
+	}
+	return unproven(ctx, NewConn(conn, t)), nil
 }
 
 // ListenPacketContext implements C.ProxyAdapter
@@ -111,9 +115,21 @@ func (t *Tuic) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_
 }
 
 func (t *Tuic) dial(ctx context.Context) (quicConn *quic.Conn, err error) {
-	_, quicConn, err = common.DialQuic(ctx, t.addr, t.DialOptions(), t.dialer, t.tlsConfig, t.quicConfig, common.DialQuicOption{Early: t.option.ReduceRtt})
+	tlsConfig := t.tlsConfig
+	if t.echConfig != nil {
+		tlsConfig = tlsConfig.Clone()
+		if err = t.echConfig.ClientHandle(ctx, tlsConfig); err != nil {
+			return nil, err
+		}
+	}
+	_, quicConn, err = common.DialQuic(ctx, t.addr, t.DialOptions(), t.dialer, tlsConfig, t.quicConfig, common.DialQuicOption{Early: t.option.ReduceRtt})
 	if err != nil {
 		return nil, err
+	}
+	select {
+	case <-quicConn.HandshakeComplete():
+		markOpened(ctx) // P77
+	default: // 0-RTT: the server has not answered yet
 	}
 	common.SetCongestionController(quicConn, t.option.CongestionController, t.option.CWND, t.option.BBRProfile)
 	return quicConn, nil
@@ -215,7 +231,7 @@ func NewTuic(option TuicOption) (*Tuic, error) {
 		quicConfig.MaxStreamReceiveWindow = tuic.DefaultStreamReceiveWindow
 	}
 	if option.ReceiveWindow == 0 {
-		quicConfig.InitialConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow / 10
+		quicConfig.InitialConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow // P61
 		quicConfig.MaxConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow
 	}
 	capQUICReceiveWindows(quicConfig) // P26

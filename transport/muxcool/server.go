@@ -205,6 +205,25 @@ func serverPrincipal(ctx context.Context, metadata M.Metadata) string {
 type serverSession interface {
 	deliverDecodedFrame(decodedFrame) error
 	finish(error, bool)
+	// finishFromReader closes the session from the carrier read loop: its
+	// End goes through the carrier's End queue instead of a blocking write.
+	finishFromReader(error)
+}
+
+// endMode says whether and how finish sends End to the peer.
+type endMode uint8
+
+const (
+	endNone endMode = iota
+	endSync
+	endQueued
+)
+
+func endModeOf(sendEnd bool) endMode {
+	if sendEnd {
+		return endSync
+	}
+	return endNone
 }
 
 type serverCarrier struct {
@@ -223,6 +242,7 @@ type serverCarrier struct {
 	closedFast  atomic.Bool
 	closeErr    error
 	closeOnce   sync.Once
+	ends        endQueue
 }
 
 func newServerCarrier(runtime *ServerRuntime, parent context.Context, conn net.Conn, metadata M.Metadata, handler ServerHandler) *serverCarrier {
@@ -275,7 +295,7 @@ func (c *serverCarrier) handleFrame(frame decodedFrame) error {
 		if session == nil {
 			frame.releasePayload()
 			if frame.Status != StatusEnd {
-				return c.writeFrame(Frame{SessionID: frame.SessionID, Status: StatusEnd, Option: OptionError})
+				c.queueEnd(frame.SessionID, OptionError)
 			}
 			return nil
 		}
@@ -290,7 +310,7 @@ func (c *serverCarrier) handleFrame(frame decodedFrame) error {
 			return nil
 		}
 		if err := session.deliverDecodedFrame(frame); err != nil {
-			session.finish(err, true)
+			session.finishFromReader(err)
 		}
 		return nil
 	default:
@@ -309,12 +329,14 @@ func (c *serverCarrier) handleNew(frame decodedFrame) error {
 	if _, exists := c.sessions[frame.SessionID]; exists {
 		c.mu.Unlock()
 		frame.releasePayload()
-		return c.writeFrame(Frame{SessionID: frame.SessionID, Status: StatusEnd, Option: OptionError})
+		c.queueEnd(frame.SessionID, OptionError)
+		return nil
 	}
 	if len(c.sessions) >= c.runtime.options.MaxSessionsPerCarrier {
 		c.mu.Unlock()
 		frame.releasePayload()
-		return c.writeFrame(Frame{SessionID: frame.SessionID, Status: StatusEnd, Option: OptionError})
+		c.queueEnd(frame.SessionID, OptionError)
+		return nil
 	}
 	// Reserve the peer-controlled ID before any handler or flow work.
 	c.sessions[frame.SessionID] = nil
@@ -366,9 +388,9 @@ func (c *serverCarrier) handleNew(frame decodedFrame) error {
 	if err != nil {
 		c.removeReserved(frame.SessionID)
 		if session != nil {
-			session.finish(err, true)
+			session.finishFromReader(err)
 		} else {
-			_ = c.writeFrame(Frame{SessionID: frame.SessionID, Status: StatusEnd, Option: OptionError})
+			c.queueEnd(frame.SessionID, OptionError)
 		}
 	}
 	return nil
@@ -426,6 +448,15 @@ func (c *serverCarrier) writeFrame(frame Frame) error {
 	return err
 }
 
+// queueEnd sends End for id without blocking the read loop.
+func (c *serverCarrier) queueEnd(id uint16, option Option) {
+	c.ends.push(endRequest{id: id, option: option}, c.writeQueuedEnd)
+}
+
+func (c *serverCarrier) writeQueuedEnd(request endRequest) error {
+	return c.writeFrame(Frame{SessionID: request.id, Status: StatusEnd, Option: request.option})
+}
+
 func (c *serverCarrier) closeWithError(cause error) {
 	c.closeOnce.Do(func() {
 		if cause == nil {
@@ -445,6 +476,7 @@ func (c *serverCarrier) closeWithError(cause error) {
 		c.mu.Unlock()
 
 		c.cancel(cause)
+		c.ends.stop()
 		_ = c.conn.Close()
 		for _, session := range sessions {
 			session.finish(cause, false)

@@ -10,7 +10,7 @@ import (
 
 // P26: with the with_low_memory tag the adapters' hook really caps.
 func TestQUICWindowCeilingLowMemoryBuild(t *testing.T) {
-	cfg := quic.Config{MaxStreamReceiveWindow: 8 << 20, MaxConnectionReceiveWindow: 20 << 20}
+	cfg := quic.Config{MaxStreamReceiveWindow: 8 << 20, MaxConnectionReceiveWindow: 64 << 20}
 	capQUICReceiveWindows(&cfg)
 	if cfg.MaxStreamReceiveWindow != lowMemoryStreamReceiveWindow || cfg.MaxConnectionReceiveWindow != lowMemoryConnectionReceiveWindow {
 		t.Fatalf("got %d/%d, want the low-memory ceiling", cfg.MaxStreamReceiveWindow, cfg.MaxConnectionReceiveWindow)

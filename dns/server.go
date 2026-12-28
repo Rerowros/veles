@@ -3,6 +3,8 @@ package dns
 import (
 	"context"
 	"net"
+	"sync"
+	"time"
 
 	"github.com/metacubex/mihomo/common/sockopt"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -13,16 +15,22 @@ import (
 )
 
 var (
-	address string
-	server  = &Server{}
+	address  string
+	server   = &Server{}
+	serverMu sync.Mutex // of both
 
 	dnsDefaultTTL uint32 = 600
 )
+
+// udpServerReadTimeout is how often the UDP server wakes up without a query (patch
+// P72). The default is 2 s, and Shutdown does not wait for it.
+const udpServerReadTimeout = 24 * time.Hour
 
 type Server struct {
 	service   resolver.Service
 	tcpServer *D.Server
 	udpServer *D.Server
+	udpDone   chan struct{} // closed when the UDP socket is
 }
 
 type serverHandler struct {
@@ -62,18 +70,27 @@ func (s *Server) SetService(service resolver.Service) {
 }
 
 func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service) {
+	serverMu.Lock()
+	defer serverMu.Unlock()
 	if addr == address && service != nil {
 		server.SetService(service)
 		return
 	}
 
 	if server.tcpServer != nil {
-		_ = server.tcpServer.Shutdown()
+		if server.tcpServer.Shutdown() != nil { // not started yet
+			_ = server.tcpServer.Listener.Close()
+		}
 		server.tcpServer = nil
 	}
 
 	if server.udpServer != nil {
-		_ = server.udpServer.Shutdown()
+		if server.udpServer.Shutdown() != nil {
+			_ = server.udpServer.PacketConn.Close()
+		}
+		// Shutdown and the serving goroutine both close the socket, and the one that comes
+		// second does not wait for the first: the address may be still in use without this.
+		<-server.udpDone
 		server.udpServer = nil
 	}
 
@@ -98,33 +115,31 @@ func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Serv
 
 	address = addr
 	server = &Server{service: service}
-
-	go func() {
-		p, err := lc.ListenPacket(context.Background(), "udp", addr)
-		if err != nil {
-			log.Errorln("Start DNS server(UDP) error: %s", err.Error())
-			return
-		}
-
+	// The sockets are opened before the return: the next call may come at once, for the same
+	// address, and has to find them.
+	if p, err := lc.ListenPacket(context.Background(), "udp", addr); err != nil {
+		log.Errorln("Start DNS server(UDP) error: %s", err.Error())
+	} else {
 		if err := sockopt.UDPReuseaddr(p); err != nil {
 			log.Warnln("Failed to Reuse UDP Address: %s", err)
 		}
 
 		log.Infoln("DNS server(UDP) listening at: %s", p.LocalAddr().String())
-		server.udpServer = &D.Server{Addr: addr, PacketConn: p, Handler: server.UDPHandler()}
-		_ = server.udpServer.ActivateAndServe()
-	}()
+		srv := &D.Server{Addr: addr, PacketConn: p, Handler: server.UDPHandler(), ReadTimeout: udpServerReadTimeout}
+		done := make(chan struct{})
+		server.udpServer, server.udpDone = srv, done
+		go func() {
+			defer close(done)
+			_ = srv.ActivateAndServe()
+		}()
+	}
 
-	go func() {
-		l, err := lc.Listen(context.Background(), "tcp", addr)
-		if err != nil {
-			log.Errorln("Start DNS server(TCP) error: %s", err.Error())
-			return
-		}
-
+	if l, err := lc.Listen(context.Background(), "tcp", addr); err != nil {
+		log.Errorln("Start DNS server(TCP) error: %s", err.Error())
+	} else {
 		log.Infoln("DNS server(TCP) listening at: %s", l.Addr().String())
-		server.tcpServer = &D.Server{Addr: addr, Listener: l, Handler: server.TCPHandler()}
-		_ = server.tcpServer.ActivateAndServe()
-	}()
-
+		srv := &D.Server{Addr: addr, Listener: l, Handler: server.TCPHandler()}
+		server.tcpServer = srv
+		go func() { _ = srv.ActivateAndServe() }()
+	}
 }

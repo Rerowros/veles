@@ -109,7 +109,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateExperimental(cfg.Experimental)
 	updateMetrics(cfg.Metrics)
 	updateUsers(cfg.Users)
-	statistic.DefaultLimitManager.Replace(cfg.UserLimits)
+	statistic.DefaultLimitManager.ReplaceConfig(cfg.UserLimits)
 	updateProxies(cfg.Proxies, cfg.Providers)
 	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
 	updateSniffer(cfg.Sniffer)
@@ -120,7 +120,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
 	updateListeners(cfg.General, cfg.Listeners, force)
 	if cfg.XrayAPI != nil {
-		xrayapi.Apply(cfg.XrayAPI.Listen)
+		xrayapi.Apply(cfg.XrayAPI.Listen, cfg.XrayAPI.AllowInsecure)
 	}
 	updateTun(cfg.General) // tun should not care "force"
 	updateIPTables(cfg)
@@ -261,6 +261,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 		resolver.DefaultService = nil
 		resolver.ProxyServerHostResolver = nil
 		resolver.DirectHostResolver = nil
+		resolver.UseSystemHosts = false
 		dns.ReCreateServer("", nil, nil)
 		return
 	}
@@ -286,13 +287,14 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 		ServeExpiredTTL:      c.ServeExpiredTTL,
 	})
 	m := dns.NewEnhancer(dns.EnhancerConfig{
-		IPv6:          ipv6,
-		EnhancedMode:  c.EnhancedMode,
-		FakeIPPool:    c.FakeIPPool,
-		FakeIPPool6:   c.FakeIPPool6,
-		FakeIPSkipper: c.FakeIPSkipper,
-		FakeIPTTL:     c.FakeIPTTL,
-		UseHosts:      c.UseHosts,
+		IPv6:                 ipv6,
+		EnhancedMode:         c.EnhancedMode,
+		FakeIPPool:           c.FakeIPPool,
+		FakeIPPool6:          c.FakeIPPool6,
+		FakeIPSkipper:        c.FakeIPSkipper,
+		FakeIPTTL:            c.FakeIPTTL,
+		UseHosts:             c.UseHosts,
+		FakeIPDisableMapping: c.FakeIPDisableMapping,
 	})
 
 	// reuse cache of old host mapper

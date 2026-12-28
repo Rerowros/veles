@@ -34,6 +34,12 @@ func (o *fakeSessionOwner) writeFrame(frame Frame) error {
 	return nil
 }
 
+func (o *fakeSessionOwner) queueEnd(id uint16, option Option) {
+	go func() { _ = o.writeFrame(Frame{SessionID: id, Status: StatusEnd, Option: option}) }()
+}
+
+func (o *fakeSessionOwner) hasOtherSessions(uint16) bool { return false }
+
 func (o *fakeSessionOwner) removeSession(id uint16) {
 	o.removed <- id
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
+	"github.com/metacubex/mihomo/component/loopback"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/metrics"
 	"github.com/metacubex/mihomo/log"
@@ -280,6 +281,7 @@ func start(cfg *Config) error {
 	if httpServer != nil {
 		closeServer(httpServer)
 		httpServer = nil
+		loopback.ReleaseControl("httpServer")
 	}
 
 	// handle addr
@@ -302,6 +304,7 @@ func start(cfg *Config) error {
 
 		server := newServer(newNetworkHandler(cfg))
 		httpServer = server
+		cfg.protect("httpServer", l.Addr())
 		go serve(server, l, "External controller serve error: %s")
 	}
 	return nil
@@ -312,6 +315,7 @@ func startTLS(cfg *Config) error {
 	if tlsServer != nil {
 		closeServer(tlsServer)
 		tlsServer = nil
+		loopback.ReleaseControl("tlsServer")
 	}
 
 	// handle tlsAddr
@@ -365,6 +369,7 @@ func startTLS(cfg *Config) error {
 
 		server := newServer(newNetworkHandler(cfg))
 		tlsServer = server
+		cfg.protect("tlsServer", l.Addr())
 		go serve(server, tls.NewListener(l, tlsConfig), "External controller tls serve error: %s")
 	}
 	return nil

@@ -47,8 +47,15 @@ func serveSnellOnce(t *testing.T, tunnel C.Tunnel) net.Conn {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
+	done := make(chan struct{})
+	// Cleanup waits for the server goroutine, so it does not read
+	// HandshakeTimeout after the test restored it.
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-done
+	})
 	go func() {
+		defer close(done)
 		c, err := ln.Accept()
 		if err != nil {
 			return
@@ -81,7 +88,7 @@ func TestSnellHandshakeDeadlineClearedAfterRequest(t *testing.T) {
 	shortHandshakeTimeout(t, timeout)
 	raw := serveSnellOnce(t, echoTunnel{idle: 4 * timeout})
 	client := snell.StreamConn(raw, []byte(testPsk), snell.Version4)
-	if err := snell.WriteHeader(client, "1.2.3.4", 80, snell.Version4); err != nil {
+	if err := snell.WriteHeader(client, "1.2.3.4", 80, snell.Version4, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(4 * timeout)

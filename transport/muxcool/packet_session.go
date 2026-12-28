@@ -284,20 +284,28 @@ func (s *packetSession) closeCarrier(cause error) {
 	s.finish(cause, false)
 }
 
+// finish closes the session first and writes its End after that, outside
+// closeOnce: the carrier read loop calls it too and must not wait for a
+// WriteTo or an End stuck on a full carrier.
 func (s *packetSession) finish(cause error, sendEnd bool) {
+	finished := false
 	s.closeOnce.Do(func() {
-		s.writeMu.Lock()
-		if sendEnd {
-			_ = s.owner.writeFrame(Frame{SessionID: s.id, Status: StatusEnd})
-		}
+		finished = true
 		s.causeMu.Lock()
 		s.cause = cause
 		s.causeMu.Unlock()
 		s.closedFast.Store(true)
 		close(s.done)
-		s.writeMu.Unlock()
-		s.owner.removeSession(s.id)
 	})
+	if !finished {
+		return
+	}
+	if sendEnd {
+		s.writeMu.Lock() // after the datagram being written
+		_ = s.owner.writeFrame(Frame{SessionID: s.id, Status: StatusEnd})
+		s.writeMu.Unlock()
+	}
+	s.owner.removeSession(s.id)
 }
 
 func (s *packetSession) terminalCause() error {

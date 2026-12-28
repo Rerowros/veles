@@ -12,6 +12,7 @@ import (
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/singledo"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/dialreport"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 )
@@ -58,19 +59,26 @@ func (u *URLTest) ForceSet(name string) {
 }
 
 // DialContext implements C.ProxyAdapter
-func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Conn, err error) {
-	proxy := u.fast(true)
-	c, err = proxy.DialContext(ctx, metadata)
+func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+	c, proxy, report, err := u.dialMember(ctx, metadata, memberPicker{
+		now:   func() C.Proxy { return u.fast(true) },
+		next:  u.nextFast,
+		reset: u.fastSingle.Reset,
+	})
 	if err == nil {
 		c.AppendToChains(u)
-	} else {
+		report.WhenProven(func() { u.dialedThrough(proxy) })
+		if !N.NeedHandshake(c) { // TUIC and mux.cool: no first write to wait for
+			report.WhenProven(u.onDialSuccess)
+		}
+	} else if !callerGone(ctx) {
 		u.onDialFailed(proxy.Type(), err, u.healthCheck)
 	}
 
 	if N.NeedHandshake(c) {
 		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
 			if err == nil {
-				u.onDialSuccess()
+				report.WhenProven(u.onDialSuccess)
 			} else {
 				u.onDialFailed(proxy.Type(), err, u.healthCheck)
 			}
@@ -83,10 +91,12 @@ func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Co
 // ListenPacketContext implements C.ProxyAdapter
 func (u *URLTest) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
 	proxy := u.fast(true)
-	pc, err := proxy.ListenPacketContext(ctx, metadata)
+	dialCtx, report := dialreport.With(ctx)
+	pc, err := proxy.ListenPacketContext(dialCtx, metadata)
 	if err == nil {
 		pc.AppendToChains(u)
-	} else {
+		report.WhenProven(func() { u.dialedThrough(proxy) })
+	} else if !callerGone(ctx) && serverPacketFailure(err) {
 		u.onDialFailed(proxy.Type(), err, u.healthCheck)
 	}
 
@@ -143,14 +153,28 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 			}
 
 			delay := proxy.LastDelayForTestUrl(u.testState)
-			if u.transfer && !fast.AliveForTestUrl(u.testState) || delay < minDelay {
+			if !fast.AliveForTestUrl(u.testState) || delay < minDelay {
 				fast = proxy
 				minDelay = delay
 			}
 
 		}
+		if !fast.AliveForTestUrl(u.testState) {
+			// Nobody is alive, most likely there is no network. The first member is no better
+			// than the others then, stay on the pinned or the current one.
+			if matchedFast != nil {
+				fast = matchedFast
+			}
+			for _, proxy := range proxies {
+				if selected != "" && proxy.Name() == selected {
+					fast = proxy
+				}
+			}
+			u.fastNode.Store(fast)
+			return fast, nil
+		}
 		// tolerance (always evaluate against the fresh proxy object from proxies)
-		if matchedFast == nil || !matchedFast.AliveForTestUrl(u.testState) || matchedFast.LastDelayForTestUrl(u.testState) > fast.LastDelayForTestUrl(u.testState)+u.tolerance {
+		if matchedFast == nil || !matchedFast.AliveForTestUrl(u.testState) || uint32(matchedFast.LastDelayForTestUrl(u.testState)) > uint32(fast.LastDelayForTestUrl(u.testState))+uint32(u.tolerance) {
 			u.fastNode.Store(fast)
 			return fast, nil
 		}
@@ -163,6 +187,27 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 		u.Touch()
 	}
 	return elm
+}
+
+func (u *URLTest) dialedThrough(member C.Proxy) {
+	u.dialed(member, func() []C.Proxy {
+		if member.Name() == u.selected.Load() {
+			return nil
+		}
+		return u.deadMembers()
+	}, u.healthCheck, u.fastSingle.Reset)
+}
+
+func (u *URLTest) nextFast(without ...string) (next C.Proxy) {
+	for _, proxy := range u.GetProxies(false) {
+		if named(proxy, without) || !proxy.AliveForTestUrl(u.testState) {
+			continue
+		}
+		if next == nil || proxy.LastDelayForTestUrl(u.testState) < next.LastDelayForTestUrl(u.testState) {
+			next = proxy
+		}
+	}
+	return next
 }
 
 // SupportUDP implements C.ProxyAdapter

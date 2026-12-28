@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/netchange"
 	"github.com/metacubex/mihomo/component/trie"
 
 	"github.com/metacubex/randv2"
@@ -238,6 +239,7 @@ func ClearCache() {
 }
 
 func ResetConnection() {
+	netchange.Notify()
 	if DefaultResolver != nil {
 		go DefaultResolver.ResetConnection()
 	}

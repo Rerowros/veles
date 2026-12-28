@@ -138,10 +138,8 @@ func (hc *HealthCheck) registerTransferHealthCheckTask(url string, expectedStatu
 		taskKey = adapter.TransferStateKey(url, expectedStatus, transfer.MinBytes, transfer.Stall, transfer.Timeout)
 	}
 	if existing, ok := hc.extra[taskKey]; ok {
-		if transfer.MinBytes == 0 {
-			// Preserve the provider's existing HEAD task registration semantics.
-			splitAndAddFiltersToExtra(filter, existing)
-		} else if len(filter) == 0 {
+		// No filters means every proxy, whichever group asked first.
+		if len(filter) == 0 {
 			existing.filters = nil
 		} else if len(existing.filters) != 0 {
 			splitAndAddFiltersToExtra(filter, existing)

@@ -243,9 +243,17 @@ func (v *Vless) SetUsers(users []C.InboundUser) (C.InboundUserChange, error) {
 	if v.svc == nil {
 		return C.InboundUserChange{}, C.ErrInboundNotFound
 	}
+	// The config may hold users without a name. They come back here with the rest of the
+	// table when the API adds or removes somebody else, so the ones already served pass.
+	nameless := make(map[C.InboundUser]struct{})
+	for _, user := range v.GetUsers() {
+		if user.Username == "" {
+			nameless[user] = struct{}{}
+		}
+	}
 	converted := make([]LC.VlessUser, 0, len(users))
 	for _, user := range users {
-		if user.Username == "" || user.UUID == "" {
+		if _, known := nameless[user]; user.UUID == "" || user.Username == "" && !known {
 			return C.InboundUserChange{}, C.ErrInvalidInboundUser
 		}
 		if user.Flow != "" && user.Flow != vless.XRV {

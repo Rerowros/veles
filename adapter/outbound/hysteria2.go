@@ -7,11 +7,13 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/netchange"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -34,6 +36,8 @@ type Hysteria2 struct {
 
 	option *Hysteria2Option
 	client *hysteria2.Client
+
+	network atomic.Uint32 // netchange.Epoch of the connection, with dialer-proxy only (P106)
 }
 
 type Hysteria2Option struct {
@@ -92,18 +96,36 @@ type Hysteria2RealmOption struct {
 	ALPN           []string `proxy:"alpn,omitempty"`
 }
 
+// leaveOldNetwork drops the QUIC connection that goes through another proxy after the network has
+// changed (P106): the way below is gone, but QUIC sees that only after its idle timeout. Without
+// dialer-proxy the socket itself moves to the new network, and so does the connection.
+func (h *Hysteria2) leaveOldNetwork() {
+	if h.option.DialerProxy == "" {
+		return
+	}
+	if now := netchange.Epoch(); h.network.Swap(now) != now {
+		_ = h.client.CloseWithError(errors.New("network changed"))
+	}
+}
+
 func (h *Hysteria2) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+	h.leaveOldNetwork()
+	ctx, opened := trackOpened(ctx) // P77
 	c, err := h.client.DialConn(ctx, M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
 	if err != nil {
 		return nil, err
 	}
-	return NewConn(c, h), nil
+	if opened() { // shaken hands and logged in
+		return NewConn(c, h), nil
+	}
+	return unproven(ctx, NewConn(c, h)), nil
 }
 
 func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
 	if err = h.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
+	h.leaveOldNetwork()
 	pc, err := h.client.ListenPacket(ctx)
 	if err != nil {
 		return nil, err
@@ -208,7 +230,8 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
 		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
 	}
-	capQUICReceiveWindows(quicConfig) // P26
+	setHysteria2ReceiveWindows(quicConfig) // P61
+	capQUICReceiveWindows(quicConfig)      // P26
 
 	clientOptions := hysteria2.ClientOptions{
 		Context:            context.TODO(),
@@ -227,6 +250,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		ServerAddress:      M.ParseSocksaddr(addr),
 		PacketListener:     outbound.dialer,
 		QuicDialer: qtls.QuicDialerFunc(func(ctx context.Context, addr string, dialer qtls.PacketDialer, tlsCfg *tls.Config, cfg *quic.Config, early bool) (net.PacketConn, *quic.Conn, error) {
+			markOpened(ctx) // P77
 			err := echConfig.ClientHandle(ctx, tlsCfg)
 			if err != nil {
 				return nil, nil, err
@@ -330,6 +354,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		return nil, err
 	}
 	outbound.client = client
+	outbound.network.Store(netchange.Epoch())
 
 	return outbound, nil
 }

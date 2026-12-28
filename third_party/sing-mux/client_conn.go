@@ -235,10 +235,7 @@ func (c *clientPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) 
 	if err != nil {
 		return
 	}
-	if cap(p) < int(length) {
-		return 0, nil, io.ErrShortBuffer
-	}
-	n, err = io.ReadFull(c.conn, p[:length])
+	n, err = readDatagram(c.conn, p, int(length))
 	return
 }
 
@@ -329,10 +326,7 @@ func (c *clientPacketAddrConn) ReadFrom(p []byte) (n int, addr net.Addr, err err
 	if err != nil {
 		return
 	}
-	if cap(p) < int(length) {
-		return 0, nil, io.ErrShortBuffer
-	}
-	n, err = io.ReadFull(c.conn, p[:length])
+	n, err = readDatagram(c.conn, p, int(length))
 	return
 }
 
@@ -440,4 +434,17 @@ func (c *clientPacketAddrConn) NeedAdditionalReadDeadline() bool {
 
 func (c *clientPacketAddrConn) Upstream() any {
 	return c.conn
+}
+
+// readDatagram reads one datagram. What does not fit into p is dropped, as the
+// system does for UDP: an error here would end the whole stream (upstream v0.3.14).
+func readDatagram(r io.Reader, p []byte, length int) (n int, err error) {
+	if len(p) >= length {
+		return io.ReadFull(r, p[:length])
+	}
+	n, err = io.ReadFull(r, p)
+	if err == nil {
+		_, err = io.CopyN(io.Discard, r, int64(length-n))
+	}
+	return
 }

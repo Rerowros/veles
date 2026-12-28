@@ -191,13 +191,11 @@ func TestVelesFirefox160GreaseECHEncIsUniform(t *testing.T) {
 	}
 }
 
-// "firefox" keeps mihomo's meaning (Firefox 148): the patch only adds names.
-func TestVelesFirefoxStaysStock(t *testing.T) {
-	id, ok := GetClientFingerprint("firefox")
-	if !ok || id != utls.HelloFirefox_148 {
-		t.Fatalf("firefox is %v", id)
-	}
+// P78: "firefox" is Firefox 160; Firefox 148, its meaning in mihomo, has its
+// own name.
+func TestVelesFirefoxNames(t *testing.T) {
 	for name, want := range map[string]UClientHelloID{
+		"firefox": HelloFirefox160, "Firefox": HelloFirefox160, "firefox148": utls.HelloFirefox_148,
 		"firefox156": HelloFirefox156, "firefox160": HelloFirefox160,
 		"hellofirefox_156": HelloFirefox156, "HelloFirefox_160": HelloFirefox160,
 	} {
@@ -295,6 +293,27 @@ func TestVelesFirefox160WebsocketALPN(t *testing.T) {
 	}
 	if shares := keyShareShape(t, got.extensions[extKeyShare]); len(shares) != 3 || shares[0] != "11ec:04c0" {
 		t.Fatalf("key shares %v", shares)
+	}
+}
+
+// P78: a REALITY handshake without ML-KEM keeps the hello of Firefox 148, the
+// one used before; with ML-KEM it is Firefox 160.
+func TestVelesFirefoxClassicRealityStays148(t *testing.T) {
+	shape := func(id UClientHelloID, mlkem bool) parsedClientHello {
+		hello, _ := captureRealityClientHelloWithConfig(t, id, RealityConfig{SupportX25519MLKEM768: mlkem})
+		return parseClientHello(t, hello.Raw)
+	}
+	same := func(a, b parsedClientHello) bool {
+		return slices.Equal(a.cipherSuites, b.cipherSuites) && slices.Equal(a.extensionIDs, b.extensionIDs)
+	}
+	for _, name := range []string{"firefox", "firefox156", "firefox160"} {
+		id, _ := GetClientFingerprint(name)
+		if !same(shape(id, false), shape(utls.HelloFirefox_148, false)) {
+			t.Errorf("%s without ML-KEM is not Firefox 148", name)
+		}
+		if got := shape(id, true); same(got, shape(utls.HelloFirefox_148, true)) || !same(got, parseClientHello(t, buildRawClientHello(t, "firefox160", "example.com"))) {
+			t.Errorf("%s with ML-KEM is not Firefox 160", name)
+		}
 	}
 }
 

@@ -158,17 +158,29 @@ func (s *serverStream) readOutput() {
 }
 
 func (s *serverStream) finish(cause error, sendEnd bool) {
+	s.finishWithEnd(cause, endModeOf(sendEnd))
+}
+
+func (s *serverStream) finishFromReader(cause error) {
+	s.finishWithEnd(cause, endQueued)
+}
+
+func (s *serverStream) finishWithEnd(cause error, end endMode) {
 	s.closeOnce.Do(func() {
 		close(s.done)
 		_ = s.peer.Close()
 		_ = s.client.Close()
 		s.carrier.removeSession(s.id, s)
-		if sendEnd {
+		if end != endNone {
 			option := Option(0)
 			if cause != nil && !errors.Is(cause, io.EOF) && !errors.Is(cause, net.ErrClosed) {
 				option = OptionError
 			}
-			_ = s.carrier.writeFrame(Frame{SessionID: s.id, Status: StatusEnd, Option: option})
+			if end == endQueued {
+				s.carrier.queueEnd(s.id, option)
+			} else {
+				_ = s.carrier.writeFrame(Frame{SessionID: s.id, Status: StatusEnd, Option: option})
+			}
 		}
 	})
 }
