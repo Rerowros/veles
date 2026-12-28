@@ -98,7 +98,15 @@ func getProxyTransfer(w http.ResponseWriter, r *http.Request) {
 		bad("min-bytes must not exceed max-bytes")
 		return
 	}
+	// The stall watchdog starts only after response headers, so a default
+	// stall equal to the timeout could never fire first: a frozen node would
+	// get 504 instead of 503 "stalled". Leave half the budget for dial,
+	// handshake and headers; timeouts too short for the minimum stall keep
+	// the default and report a plain timeout.
 	stall := adapter.TransferDefaultStall
+	if half := timeout / 2; half < stall && half >= adapter.TransferMinStall {
+		stall = half
+	}
 	if value := query.Get("stall"); value != "" {
 		ms, parseErr := strconv.ParseInt(value, 10, 64)
 		if parseErr != nil || ms < adapter.TransferMinStall.Milliseconds() || ms > timeoutMS {
@@ -137,5 +145,9 @@ func getProxyTransfer(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Warnln("Transfer test for %s failed: %s", proxy.Name(), message)
 	render.Status(r, status)
-	render.JSON(w, r, render.M{"message": message, "bytes": out.Bytes})
+	body := render.M{"message": message, "bytes": out.Bytes}
+	if out.Stage != "" {
+		body["stage"] = out.Stage
+	}
+	render.JSON(w, r, body)
 }

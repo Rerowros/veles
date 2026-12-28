@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/metacubex/mihomo/component/netchange"
 	"github.com/metacubex/mihomo/transport/anytls/padding"
 	"github.com/metacubex/mihomo/transport/anytls/skiplist"
 	"github.com/metacubex/mihomo/transport/anytls/util"
@@ -112,17 +113,27 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *Client) getIdleSession() (idle *Session) {
+	var stale []*Session // of the network before the change: dead or about to be
 	c.idleSessionLock.Lock()
-	if !c.idleSession.IsEmpty() {
+	for idle == nil && !c.idleSession.IsEmpty() {
 		it := c.idleSession.Iterate()
-		idle = it.Value()
+		session := it.Value()
 		c.idleSession.Remove(it.Key())
+		if session.network == netchange.Epoch() {
+			idle = session
+		} else {
+			stale = append(stale, session)
+		}
 	}
 	c.idleSessionLock.Unlock()
+	for _, session := range stale {
+		_ = session.Close()
+	}
 	return
 }
 
 func (c *Client) createSession(ctx context.Context) (*Session, error) {
+	network := netchange.Epoch()
 	underlying, err := c.dialOut(ctx)
 	if err != nil {
 		return nil, err
@@ -130,6 +141,7 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 
 	session := NewClientSession(underlying, c.padding, c.clientMetadata)
 	session.seq = c.sessionCounter.Add(1)
+	session.network = network
 	session.dieHook = func() {
 		if !c.disableReuse {
 			c.idleSessionLock.Lock()

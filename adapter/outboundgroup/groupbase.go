@@ -12,7 +12,9 @@ import (
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/atomic"
+	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/constant/features"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -43,6 +45,9 @@ type GroupBase struct {
 	transferTimeout   time.Duration
 	transferMinBytes  int64
 	transferStall     time.Duration
+
+	early   earlyLeave
+	recheck recheck
 
 	// for GetProxies
 	getProxiesMutex  sync.Mutex
@@ -255,14 +260,36 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	return proxies
 }
 
-func (gb *GroupBase) testProxy(ctx context.Context, proxy C.Proxy, url string, expectedStatus utils.IntRanges[uint16], expectedMatches bool) (uint16, error) {
-	if gb.transferMinBytes > 0 && url == gb.transferURL {
-		canUpdate := expectedMatches && ctx.Err() == nil
-		if canUpdate {
-			if dl, ok := ctx.Deadline(); ok && gb.transferTimeout > 0 && time.Until(dl) < gb.transferTimeout {
-				canUpdate = false
-			}
+// transferDeadlineSlack absorbs the few milliseconds between the API handler
+// arming its timeout and URLTest reading it, so timeout=<group timeout> is not
+// mistaken for a shortened request.
+const transferDeadlineSlack = 100 * time.Millisecond
+
+// shortenedTransferDeadline reports whether the caller explicitly asked for a
+// shorter budget than the group's transfer timeout. Such probes must not
+// overwrite the production transfer state.
+func shortenedTransferDeadline(ctx context.Context, groupTimeout time.Duration) bool {
+	dl, ok := ctx.Deadline()
+	return ok && groupTimeout > 0 && time.Until(dl)+transferDeadlineSlack < groupTimeout
+}
+
+// detachTransferDeadline keeps explicit cancellation (client gone, shutdown)
+// but drops the caller's deadline: state-writing probes are bounded by the
+// group's own transfer timeout, like provider health checks, so a request
+// deadline that fires first (or a semaphore wait) cannot discard the result.
+func detachTransferDeadline(ctx context.Context) (context.Context, func()) {
+	detached, cancel := context.WithCancel(contextutils.WithoutCancel(ctx))
+	stop := contextutils.AfterFunc(ctx, func() {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			cancel()
 		}
+	})
+	return detached, func() { stop(); cancel() }
+}
+
+func (gb *GroupBase) testProxy(ctx context.Context, proxy C.Proxy, url string, expectedStatus utils.IntRanges[uint16], canUpdate bool) (uint16, error) {
+	if gb.transferMinBytes > 0 && url == gb.transferURL {
+		canUpdate = canUpdate && ctx.Err() == nil
 		probeCtx := ctx
 		var cancel context.CancelFunc
 		if gb.transferTimeout > 0 {
@@ -309,6 +336,18 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
 				(len(gb.transferExpected) == 0 && effectiveExpected.String() == "0-65535")
 		}
 	}
+	// Decide once, on entry, whether results may be recorded; the remaining
+	// budget after goroutine start or semaphore wait must not change that.
+	// Waiting for a slot stays bound to the request deadline (a node still
+	// queued when it fires is skipped and not recorded), so the reply comes
+	// no later than the request deadline plus one group timeout.
+	canUpdate := expectedMatches && !shortenedTransferDeadline(ctx, gb.transferTimeout)
+	probeParent := ctx
+	if canUpdate && gb.transferTimeout > 0 {
+		var stop func()
+		probeParent, stop = detachTransferDeadline(ctx)
+		defer stop()
+	}
 	for _, proxy := range proxies {
 		proxy := proxy
 		wg.Add(1)
@@ -321,8 +360,11 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
 				case <-ctx.Done():
 					return
 				}
+				if ctx.Err() != nil {
+					return // slot freed together with the deadline: never started
+				}
 			}
-			delay, err := gb.testProxy(ctx, proxy, url, effectiveExpected, expectedMatches)
+			delay, err := gb.testProxy(probeParent, proxy, url, effectiveExpected, canUpdate)
 			if err == nil {
 				lock.Lock()
 				mp[proxy.Name()] = delay
@@ -339,6 +381,13 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
 	}
 }
 
+// callerGone reports that the caller itself gave up the dial: a DNS server that lost the race, the
+// check of a neighbour that is no longer needed. That says nothing about the server. An expired
+// deadline does.
+func callerGone(ctx context.Context) bool {
+	return errors.Is(ctx.Err(), context.Canceled)
+}
+
 func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func()) {
 	if adapterType == C.Direct || adapterType == C.Compatible || adapterType == C.Reject || adapterType == C.Pass || adapterType == C.RejectDrop {
 		return
@@ -350,28 +399,25 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 
 	go func() {
 		if strings.Contains(err.Error(), "connection refused") {
-			fn()
+			if gb.mayCheck() {
+				fn()
+			}
 			return
 		}
 
 		gb.failedTestMux.Lock()
+		if gb.failedTimes > 0 && time.Since(gb.failedTime) > gb.failedWindow() {
+			// The old streak expired, this failure starts a new one.
+			gb.failedTimes = 0
+		}
 		gb.failedTimes++
-		trigger := false
 		if gb.failedTimes == 1 {
-			log.Debugln("ProxyGroup: %s first failed", gb.Name())
 			gb.failedTime = time.Now()
-		} else {
-			if time.Since(gb.failedTime) > time.Duration(gb.testTimeout)*time.Millisecond {
-				gb.failedTimes = 0
-				gb.failedTestMux.Unlock()
-				return
-			}
-
-			log.Debugln("ProxyGroup: %s failed count: %d", gb.Name(), gb.failedTimes)
-			if gb.failedTimes >= gb.maxFailedTimes {
-				log.Warnln("because %s failed multiple times, activate health check", gb.Name())
-				trigger = true
-			}
+		}
+		log.Debugln("ProxyGroup: %s failed count: %d", gb.Name(), gb.failedTimes)
+		trigger := gb.failedTimes >= gb.maxFailedTimes && gb.mayCheck()
+		if trigger {
+			log.Warnln("because %s failed multiple times, activate health check", gb.Name())
 		}
 		gb.failedTestMux.Unlock()
 
@@ -379,6 +425,18 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 			fn()
 		}
 	}()
+}
+
+// failedWindow is the time in which maxFailedTimes failures count as one streak.
+// Requests made one after another each wait for the whole dial timeout, so the
+// window has to include it: with the test timeout alone (both are 5s by default)
+// the second failure always came too late and the group never left a dead server.
+func (gb *GroupBase) failedWindow() time.Duration {
+	dial := dialer.LongestDial() // tcp-connect-timeout or a slow handshake (P91) can make one failure longer than 5s
+	if dial < C.DefaultTCPTimeout {
+		dial = C.DefaultTCPTimeout
+	}
+	return time.Duration(gb.testTimeout)*time.Millisecond + time.Duration(gb.maxFailedTimes-1)*dial
 }
 
 func (gb *GroupBase) healthCheck() {
@@ -397,6 +455,7 @@ func (gb *GroupBase) healthCheck() {
 	}
 
 	wg.Wait()
+	gb.checked()
 	gb.failedTestMux.Lock()
 	gb.failedTimes = 0
 	gb.failedTestMux.Unlock()

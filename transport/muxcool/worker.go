@@ -9,10 +9,23 @@ import (
 	"time"
 )
 
+// silentCarrierTimeout is how long a carrier may stay silent after a session was
+// opened on it before new sessions prefer another carrier. After a network change
+// the old TCP connection is dead but not closed, and without this every new session
+// joins it until the kernel gives up.
+const silentCarrierTimeout = 5 * time.Second
+
+// stalledCarrierTimeout is how long one frame may wait for a session that does not
+// read before new sessions prefer another carrier. mux.cool has no flow control of
+// its own, so until the paused download is read or closed (downlinkStallTimeout)
+// nothing arrives on this carrier for anybody.
+const stalledCarrierTimeout = 300 * time.Millisecond
+
 var errWorkerUnavailable = errors.New("mux.cool carrier is unavailable")
 
 type carrierWorker struct {
 	conn        net.Conn
+	network     uint32 // netchange.Epoch when it was dialed (P106)
 	maxActive   int
 	maxLifetime int
 	onClosed    func(*carrierWorker)
@@ -30,6 +43,13 @@ type carrierWorker struct {
 	closedFast  atomic.Bool
 	closeErr    error
 	closeOnce   sync.Once
+	ends        endQueue
+	// waitingSince is when the oldest session still without any answer from the
+	// carrier was opened, zero once anything is read.
+	waitingSince time.Time
+	// deliveringSince is when the read loop began to hand over the current frame,
+	// in Unix nanoseconds, zero between frames.
+	deliveringSince atomic.Int64
 }
 
 func newCarrierWorker(conn net.Conn, maxActive, maxLifetime int, onClosed func(*carrierWorker)) *carrierWorker {
@@ -96,6 +116,9 @@ func (w *carrierWorker) allocateIDLocked() (uint16, error) {
 	}
 	w.nextID++
 	w.lifetime++
+	if w.waitingSince.IsZero() {
+		w.waitingSince = time.Now()
+	}
 	if w.lifetime >= w.maxLifetime || w.nextID == uint32(^uint16(0)) {
 		w.draining = true
 	}
@@ -104,6 +127,18 @@ func (w *carrierWorker) allocateIDLocked() (uint16, error) {
 
 func (w *carrierWorker) availableLocked() bool {
 	return !w.closed && !w.draining && len(w.sessions) < w.maxActive && w.lifetime < w.maxLifetime && w.nextID < uint32(^uint16(0))
+}
+
+func (w *carrierWorker) silent() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return !w.waitingSince.IsZero() && time.Since(w.waitingSince) >= silentCarrierTimeout
+}
+
+// stalled reports that the read loop is stuck behind a session that does not read.
+func (w *carrierWorker) stalled() bool {
+	since := w.deliveringSince.Load()
+	return since != 0 && time.Now().UnixNano()-since >= int64(stalledCarrierTimeout)
 }
 
 func (w *carrierWorker) activeSessions() int {
@@ -168,6 +203,9 @@ func (w *carrierWorker) readLoop() {
 			w.close(err)
 			return
 		}
+		w.mu.Lock()
+		w.waitingSince = time.Time{}
+		w.mu.Unlock()
 		if frame.Status == StatusKeepAlive {
 			frame.releasePayload()
 			continue
@@ -181,17 +219,44 @@ func (w *carrierWorker) readLoop() {
 			if frame.Status == StatusEnd {
 				continue
 			}
-			if err := w.writeFrame(Frame{SessionID: frame.SessionID, Status: StatusEnd}); err != nil {
-				return
-			}
+			w.queueEnd(frame.SessionID, 0)
 			continue
 		}
 
-		if err := logicalSession.deliverDecodedFrame(frame); err != nil && !errors.Is(err, net.ErrClosed) {
+		w.deliveringSince.Store(time.Now().UnixNano())
+		err = logicalSession.deliverDecodedFrame(frame)
+		w.deliveringSince.Store(0)
+		if err != nil && !errors.Is(err, net.ErrClosed) {
 			w.close(err)
 			return
 		}
 	}
+}
+
+func (w *carrierWorker) hasOtherSessions(id uint16) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	others := len(w.sessions)
+	if _, own := w.sessions[id]; own {
+		others--
+	}
+	return others > 0
+}
+
+// queueEnd sends End for id without blocking the read loop.
+func (w *carrierWorker) queueEnd(id uint16, option Option) {
+	w.ends.push(endRequest{id: id, option: option}, w.writeQueuedEnd)
+}
+
+func (w *carrierWorker) writeQueuedEnd(request endRequest) error {
+	w.mu.Lock()
+	_, live := w.sessions[request.id]
+	w.mu.Unlock()
+	if live {
+		// The ID now belongs to a new local session; its End would close it.
+		return nil
+	}
+	return w.writeFrame(Frame{SessionID: request.id, Status: StatusEnd, Option: request.option})
 }
 
 func (w *carrierWorker) close(cause error) {
@@ -211,6 +276,7 @@ func (w *carrierWorker) close(cause error) {
 		w.sessions = nil
 		w.mu.Unlock()
 
+		w.ends.stop()
 		_ = w.conn.Close()
 		for _, logicalSession := range sessions {
 			logicalSession.closeCarrier(cause)

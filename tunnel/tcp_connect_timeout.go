@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
+	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/dialreport"
 	C "github.com/metacubex/mihomo/constant"
 )
 
@@ -33,7 +35,9 @@ func SetTCPConnectTimeout(milliseconds int64) error {
 	if err := ValidateTCPConnectTimeout(milliseconds); err != nil {
 		return err
 	}
-	tcpConnectTimeout.Store(time.Duration(milliseconds) * time.Millisecond)
+	timeout := time.Duration(milliseconds) * time.Millisecond
+	tcpConnectTimeout.Store(timeout)
+	dialer.SetConnectTimeout(timeout)
 	return nil
 }
 
@@ -44,7 +48,8 @@ func TCPConnectTimeout() time.Duration {
 func tcpConnectContext(parent context.Context) (context.Context, context.CancelFunc) {
 	timeout := TCPConnectTimeout()
 	if timeout == 0 {
-		timeout = C.DefaultTCPTimeout
+		// P91: a server that has begun to answer gets as much again. A chosen timeout is exact.
+		return dialreport.WithBudget(parent, C.DefaultTCPTimeout, dialer.AnsweringTimeout)
 	}
 	return context.WithTimeout(parent, timeout)
 }

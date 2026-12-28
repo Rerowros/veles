@@ -23,9 +23,11 @@ func TestVelesFingerprintVersions(t *testing.T) {
 	// (Firefox 120 / Safari 16) in a consumer module.
 	for name, want := range map[string]string{
 		"chrome":  "155", // P20
-		"firefox": "148",
-		"safari":  "26.3",
-		"edge":    "85",
+		"firefox": "160", // P78
+		// the version utls itself has: this one catches the MVS downgrade
+		"firefox148": "148",
+		"safari":     "26.3",
+		"edge":       "85",
 	} {
 		id, ok := GetFingerprint(name)
 		if !ok {
@@ -71,7 +73,7 @@ func TestVelesRealityMLKEMFingerprintReachesClientHello(t *testing.T) {
 		SupportX25519MLKEM768: true,
 		MLKEMFingerprint:      &firefox,
 	})
-	assertClientHelloShape(t, buildClientHello(t, utls.HelloFirefox_Auto), hello)
+	assertClientHelloShape(t, buildClientHello(t, HelloFirefoxAuto), hello)
 	if !slices.Contains(keyShareGroups(hello), utls.X25519MLKEM768) {
 		t.Fatalf("Firefox ClientHello has no X25519MLKEM768: %v", keyShareGroups(hello))
 	}

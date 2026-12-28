@@ -210,7 +210,7 @@ func TestVlessXHTTPIdleSessionKept(t *testing.T) {
 						return d.DialContext(ctx, "tcp", addr)
 					},
 					func(ctx context.Context, raw net.Conn, isH2 bool) (net.Conn, error) { return raw, nil },
-					nil, tc.alpn, 0)
+					nil, tc.alpn, 0, 0)
 			}
 			client, err := xhttp.NewClient(&xhttp.Config{Host: "example.com", Path: "/x", Mode: tc.mode}, makeTransport, nil, false)
 			if err != nil {

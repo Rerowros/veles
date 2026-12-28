@@ -12,11 +12,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/dialreport"
 	C "github.com/metacubex/mihomo/constant"
 )
 
@@ -37,7 +39,14 @@ type TransferResult struct {
 	Bytes    int64  `json:"bytes"`
 	Status   int    `json:"status"`
 	Protocol string `json:"protocol"`
+	// Stage of a failure: TransferStageDial or TransferStageRequest, empty before dialing.
+	Stage string `json:"-"`
 }
+
+const (
+	TransferStageDial    = "dial"    // the proxy itself did not connect
+	TransferStageRequest = "request" // it did, the target gave no good answer through it
+)
 
 // ProxyTransfer performs a bounded GET through proxy. It deliberately does
 // not update proxy health history; API callers use it as an ad-hoc probe.
@@ -59,10 +68,17 @@ func ProxyTransfer(ctx context.Context, proxy C.ProxyAdapter, target *url.URL, e
 	if err != nil {
 		return out, err
 	}
+	// Atomic: Do may return on a cancelled context while the dial is still going.
+	var connected atomic.Bool
 	transport := &http.Transport{
 		DialContext: func(context.Context, string, string) (net.Conn, error) {
 			m := metadata
-			return proxy.DialContext(reqCtx, &m)
+			conn, err := proxy.DialContext(dialreport.Fresh(reqCtx), &m) // P73
+			if err != nil {
+				return nil, err
+			}
+			connected.Store(true)
+			return conn, nil
 		},
 		TLSClientConfig:    tlsConfig,
 		ForceAttemptHTTP2:  true,
@@ -82,7 +98,11 @@ func ProxyTransfer(ctx context.Context, proxy C.ProxyAdapter, target *url.URL, e
 	req.Header.Set("Accept-Encoding", "identity")
 
 	start := time.Now()
+	out.Stage = TransferStageDial
 	resp, err := client.Do(req)
+	if connected.Load() {
+		out.Stage = TransferStageRequest
+	}
 	if err != nil {
 		return out, err
 	}

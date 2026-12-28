@@ -6,6 +6,7 @@ import (
 	"net"
 
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/dialreport"
 	"github.com/metacubex/mihomo/component/ech"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	"github.com/metacubex/mihomo/transport/jls"
@@ -32,6 +33,7 @@ type TLSConfig struct {
 	Reality           *tlsC.RealityConfig
 	TLSMirror         *tlsmirror.Config
 	TLSMirrorDialer   tlsmirror.EnrollmentDialer
+	SessionCache      *tlsC.SessionCache // P83: nil means no resumption
 }
 
 func (cfg *TLSConfig) ToStdConfig() (*tls.Config, error) {
@@ -128,6 +130,8 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 		if err != nil {
 			return nil, err
 		}
+		tlsC.EnableResumption(tlsConfig, cfg.SessionCache, clientFingerprint)
+		tlsConfig.KeyLogWriter = dialreport.HandshakeLog(ctx) // P91
 		tlsConn := tlsC.UClient(conn, tlsConfig, clientFingerprint)
 		if len(cfg.NextProtos) == 1 && cfg.NextProtos[0] == "http/1.1" {
 			// P27: the fingerprint would still offer ALPN h2 and send ALPS(h2);
@@ -141,6 +145,7 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 		if err != nil {
 			return nil, err
 		}
+		tlsC.ReleaseHandshakeState(tlsConn)
 		return tlsConn, nil
 	}
 
@@ -149,6 +154,7 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 		return nil, err
 	}
 
+	tlsConfig.KeyLogWriter = dialreport.HandshakeLog(ctx) // P91
 	tlsConn := tls.Client(conn, tlsConfig)
 
 	err = tlsConn.HandshakeContext(ctx)

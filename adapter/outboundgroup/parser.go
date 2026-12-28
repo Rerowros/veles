@@ -89,6 +89,17 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 
 	groupName := groupOption.Name
 
+	for key, expressions := range map[string]string{"filter": groupOption.Filter, "exclude-filter": groupOption.ExcludeFilter} {
+		if expressions == "" {
+			continue
+		}
+		for _, expression := range strings.Split(expressions, "`") {
+			if _, err := regexp2.Compile(expression, regexp2.None); err != nil {
+				return nil, fmt.Errorf("%s: invalid %s: %w", groupName, key, err)
+			}
+		}
+	}
+
 	if groupOption.EmptyFallback == "" {
 		groupOption.EmptyFallback = "COMPATIBLE"
 	}

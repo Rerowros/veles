@@ -1,9 +1,10 @@
-//go:build linux && !android
+//go:build linux && amd64 && !android
 
 // Package gcballast raises the garbage collector's heap goal of a server
-// build. Importing it is enough. Only Linux builds other than Android get the
-// ballast: server nodes run there; clients on Windows, macOS and mobile do not
-// need it (gcballast_other.go).
+// build. Importing it is enough. Only Linux on amd64 gets the ballast: server
+// nodes run there. Clients on Windows, macOS and mobile do not need it, and Linux
+// on another processor may be a router with 128 MB, where it costs 8-10 MB of
+// RSS (gcballast_other.go, P109).
 //
 // Ported from getmikan/Citrus component/gcballast/gcballast.go (GPL-3.0).
 package gcballast
@@ -23,7 +24,8 @@ import (
 // small goal means a GC cycle every few milliseconds. The ballast is one
 // pointer-free allocation that is kept and never written: the GC counts it as
 // live, so the goal grows by its size, but never scans it, and its pages are
-// never touched, so it takes no RSS. It is counted in the heap metrics and
+// never touched, so it takes no RSS itself; the garbage the higher goal allows
+// does. It is counted in the heap metrics and
 // against GOMEMLIMIT, so it is left out when GOGC or GOMEMLIMIT is set:
 // whoever tunes the GC gets exactly what they set.
 const gcBallastSize = 8 << 20

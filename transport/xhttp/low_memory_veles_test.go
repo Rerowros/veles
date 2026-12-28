@@ -14,19 +14,23 @@ import (
 )
 
 func TestVelesLowMemoryPacketUpLimits(t *testing.T) {
-	// Default (non-low-memory) builds stay completely untouched.
+	// Default builds only bound the bytes being written at the same time (P52).
 	for _, tc := range []struct {
-		postBytes   int
-		maxInFlight int
+		postBytes    int
+		maxInFlight  int
+		wantInFlight int
 	}{
-		{1_000_000, PacketUpMaxInFlight},
-		{64 << 10, PacketUpMaxInFlight},
-		{32 << 10, 1},
-		{0, PacketUpMaxInFlight},
+		{1_000_000, PacketUpMaxInFlight, 1},
+		{512 << 10, PacketUpMaxInFlight, 1},
+		{256 << 10, PacketUpMaxInFlight, 2},
+		{128 << 10, PacketUpMaxInFlight, 4},
+		{64 << 10, PacketUpMaxInFlight, PacketUpMaxInFlight},
+		{32 << 10, 1, 1},
+		{0, PacketUpMaxInFlight, PacketUpMaxInFlight},
 	} {
 		pb, inflight, unacked := packetUpLimitsFor(false, tc.postBytes, tc.maxInFlight)
 		require.Equal(t, tc.postBytes, pb)
-		require.Equal(t, tc.maxInFlight, inflight)
+		require.Equal(t, tc.wantInFlight, inflight)
 		require.Equal(t, packetUpMaxUnacked, unacked)
 	}
 
@@ -113,7 +117,7 @@ func TestVelesLowMemoryDialPacketUpAdaptiveWindow(t *testing.T) {
 						return d.DialContext(ctx, "tcp", ln.Addr().String())
 					},
 					func(ctx context.Context, conn net.Conn, isH2 bool) (net.Conn, error) { return conn, nil },
-					nil, nil, 0,
+					nil, nil, 0, 0,
 				)
 			}
 			cli, err := NewClient(cfg, makeRT, nil, false)
@@ -139,7 +143,7 @@ func TestVelesLowMemoryDialPacketUpAdaptiveWindow(t *testing.T) {
 				wantDefaultPost, err := cfg.GetNormalizedScMaxEachPostBytes()
 				require.NoError(t, err)
 				require.Equal(t, wantDefaultPost.Max, w.scMaxEachPostBytes)
-				require.Equal(t, PacketUpMaxInFlight, cap(w.inFlight))
+				require.Equal(t, capPacketUpBodiesInFlight(wantDefaultPost.Max, PacketUpMaxInFlight), cap(w.inFlight))
 				require.Equal(t, packetUpMaxUnacked, len(w.unacked))
 			}
 		})
@@ -149,22 +153,22 @@ func TestVelesLowMemoryDialPacketUpAdaptiveWindow(t *testing.T) {
 func TestVelesLowMemoryH3QUICWindows(t *testing.T) {
 	require.NotPanics(t, func() { capH3QUICConfig(nil) })
 
-	rt := NewTransport(nil, nil, func(context.Context, *quic.Config) (*quic.Conn, error) { return nil, nil }, []string{"h3"}, 0)
+	rt := NewTransport(nil, nil, func(context.Context, *quic.Config) (*quic.Conn, error) { return nil, nil }, []string{"h3"}, 0, 0)
 	h3t, ok := rt.(*http3.Transport)
 	require.True(t, ok)
 	if features.WithLowMemory {
 		require.Equal(t, uint64(lowMemoryH3InitialStreamWindow), h3t.QUICConfig.InitialStreamReceiveWindow)
 		require.Equal(t, uint64(lowMemoryH3MaxStreamWindow), h3t.QUICConfig.MaxStreamReceiveWindow)
-		require.Equal(t, uint64(lowMemoryH3InitialConnectionWindow), h3t.QUICConfig.InitialConnectionReceiveWindow)
-		require.Equal(t, uint64(lowMemoryH3MaxConnectionWindow), h3t.QUICConfig.MaxConnectionReceiveWindow)
+		require.Equal(t, uint64(lowMemoryH3ConnectionWindow), h3t.QUICConfig.InitialConnectionReceiveWindow)
+		require.Equal(t, uint64(lowMemoryH3ConnectionWindow), h3t.QUICConfig.MaxConnectionReceiveWindow)
 	} else {
 		require.Zero(t, h3t.QUICConfig.InitialStreamReceiveWindow)
 		require.Zero(t, h3t.QUICConfig.MaxStreamReceiveWindow)
-		require.Zero(t, h3t.QUICConfig.InitialConnectionReceiveWindow)
-		require.Zero(t, h3t.QUICConfig.MaxConnectionReceiveWindow)
+		require.Equal(t, uint64(h3ConnectionWindow), h3t.QUICConfig.InitialConnectionReceiveWindow)
+		require.Equal(t, uint64(h3ConnectionWindow), h3t.QUICConfig.MaxConnectionReceiveWindow)
 	}
 
-	h1rt := NewTransport(nil, nil, nil, []string{"http/1.1"}, 0)
+	h1rt := NewTransport(nil, nil, nil, []string{"http/1.1"}, 0, 0)
 	ht, ok := h1rt.(*http.Transport)
 	require.True(t, ok)
 	if features.WithLowMemory {
@@ -174,13 +178,35 @@ func TestVelesLowMemoryH3QUICWindows(t *testing.T) {
 	}
 }
 
-func TestVelesScMaxEachPostBytesRejectsZeroMin(t *testing.T) {
-	cfg := &Config{
-		Host:               "example.com",
-		Path:               "/xhttp",
-		Mode:               "packet-up",
-		ScMaxEachPostBytes: "0-1",
+func TestVelesH2StreamWindow(t *testing.T) {
+	require.Equal(t, 8<<20, h2StreamWindow(false, 8<<20))
+	require.Equal(t, lowMemoryH2StreamWindow, h2StreamWindow(true, 8<<20))
+	require.Equal(t, 1<<20, h2StreamWindow(true, 1<<20))
+}
+
+// A zero minimum is lifted to 1 instead of failing the client (and with it the
+// whole profile/provider); Rand never yields an empty post budget.
+func TestVelesScMaxEachPostBytesLiftsZeroMin(t *testing.T) {
+	for _, raw := range []string{"0-1", "0-1000000"} {
+		cfg := &Config{
+			Host:               "example.com",
+			Path:               "/xhttp",
+			Mode:               "packet-up",
+			ScMaxEachPostBytes: raw,
+		}
+		r, err := cfg.GetNormalizedScMaxEachPostBytes()
+		require.NoError(t, err, raw)
+		require.Equal(t, 1, r.Min, raw)
+		for i := 0; i < 1000; i++ {
+			require.Positive(t, r.Rand(), raw)
+		}
+		_, err = NewClient(cfg, func() http.RoundTripper { return nil }, nil, false)
+		require.NoError(t, err, raw)
+		_, err = NewServerHandler(ServerOption{Config: *cfg})
+		require.NoError(t, err, raw)
 	}
-	_, err := NewClient(cfg, func() http.RoundTripper { return nil }, nil, false)
-	require.Error(t, err)
+	for _, raw := range []string{"0", "0-0"} {
+		_, err := (&Config{ScMaxEachPostBytes: raw}).GetNormalizedScMaxEachPostBytes()
+		require.Error(t, err, raw)
+	}
 }

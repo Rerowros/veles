@@ -297,6 +297,10 @@ func parseXHTTPExtra(extra map[string]any, opts map[string]any) {
 		opts["sc-min-posts-interval-ms"] = int(v)
 	}
 
+	if v, ok := extra["scMaxConcurrentPosts"].(float64); ok { // P110
+		opts["sc-max-concurrent-posts"] = int(v)
+	}
+
 	// xmux in root extra → reuse-settings
 	if xmuxAny, ok := extra["xmux"].(map[string]any); ok && len(xmuxAny) > 0 {
 		if reuse := xmuxToReuse(xmuxAny); len(reuse) > 0 {
@@ -455,11 +459,8 @@ func splitHysteria2Ports(line string) (string, string) {
 	if at := strings.LastIndex(auth, "@"); at >= 0 {
 		userinfo, auth = auth[:at+1], auth[at+1:]
 	}
-	if strings.Contains(auth, "]") {
-		return line, ""
-	}
 	colon := strings.LastIndex(auth, ":")
-	if colon < 0 {
+	if colon < 0 || colon < strings.LastIndex(auth, "]") {
 		return line, ""
 	}
 	host, ports := auth[:colon], auth[colon+1:]

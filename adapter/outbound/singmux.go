@@ -2,9 +2,11 @@ package outbound
 
 import (
 	"context"
+	"net"
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/netchange"
 	"github.com/metacubex/mihomo/component/proxydialer"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -12,6 +14,7 @@ import (
 	mux "github.com/metacubex/sing-mux"
 	E "github.com/metacubex/sing/common/exceptions"
 	M "github.com/metacubex/sing/common/metadata"
+	singN "github.com/metacubex/sing/common/network"
 )
 
 type SingMux struct {
@@ -39,11 +42,28 @@ type BrutalOption struct {
 }
 
 func (s *SingMux) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+	// Under the other protocols the mux behaves as before P77.
+	opened := func() bool { return true }
+	if s.ProxyAdapter.Type() == C.Vless {
+		ctx, opened = trackOpened(ctx)
+	}
 	c, err := s.client.DialContext(ctx, "tcp", M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
 	if err != nil {
 		return nil, err
 	}
-	return NewConn(c, s), err
+	if opened() {
+		return NewConn(c, s), nil
+	}
+	return unproven(ctx, NewConn(c, s)), nil
+}
+
+// carrierDialer opens the connections of the mux (P77).
+type carrierDialer struct{ singN.Dialer }
+
+func (d carrierDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	return dialCarrier(ctx, func(ctx context.Context) (net.Conn, error) {
+		return d.Dialer.DialContext(ctx, network, destination)
+	})
 }
 
 func (s *SingMux) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
@@ -97,13 +117,14 @@ func NewSingMux(option SingMuxOption, proxy ProxyAdapter) (ProxyAdapter, error) 
 
 	singDialer := proxydialer.NewSingDialer(proxydialer.New(proxy, option.Statistic))
 	client, err := mux.NewClient(mux.Options{
-		Dialer:         singDialer,
+		Dialer:         carrierDialer{singDialer},
 		Logger:         log.SingLogger,
 		Protocol:       option.Protocol,
 		MaxConnections: option.MaxConnections,
 		MinStreams:     option.MinStreams,
 		MaxStreams:     option.MaxStreams,
 		Padding:        option.Padding,
+		Epoch:          netchange.Epoch, // P106
 		TCPTimeout:     C.DefaultTCPTimeout,
 		Brutal: mux.BrutalOptions{
 			Enabled:    option.BrutalOpts.Enabled,

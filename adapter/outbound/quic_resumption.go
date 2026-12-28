@@ -1,6 +1,7 @@
 package outbound
 
 import (
+	tlsC "github.com/metacubex/mihomo/component/tls"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/tls"
@@ -12,6 +13,14 @@ func newQUICSessionCache(enabled bool) tls.ClientSessionCache {
 		return nil
 	}
 	return tls.NewLRUClientSessionCache(4)
+}
+
+// newTLSSessionCache is newQUICSessionCache for TLS over TCP (P83).
+func newTLSSessionCache(enabled bool) *tlsC.SessionCache {
+	if !enabled {
+		return nil
+	}
+	return tlsC.NewSessionCache()
 }
 
 // logQUICResumption logs, at debug level, whether the TLS session of a QUIC

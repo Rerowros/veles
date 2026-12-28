@@ -204,12 +204,16 @@ func Listeners() map[string]C.InboundListener {
 }
 
 // UpdateRules handle update rules
-func UpdateRules(newRules []C.Rule, newSubRule map[string][]C.Rule, rp map[string]P.RuleProvider) {
+func UpdateRules(newRules []C.Rule, newSubRule map[string][]C.Rule, newRuleProviders map[string]P.RuleProvider) (oldRules []C.Rule, oldSubRule map[string][]C.Rule, oldRuleProviders map[string]P.RuleProvider) {
 	configMux.Lock()
+	oldRules = rules
+	oldSubRule = subRules
+	oldRuleProviders = ruleProviders
 	rules = newRules
-	ruleProviders = rp
+	ruleProviders = newRuleProviders
 	subRules = newSubRule
 	configMux.Unlock()
+	return
 }
 
 // Proxies return all proxies
@@ -228,11 +232,14 @@ func RuleProviders() map[string]P.RuleProvider {
 }
 
 // UpdateProxies handle update proxies
-func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) {
+func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) (oldProxies map[string]C.Proxy, oldProviders map[string]P.ProxyProvider) {
 	configMux.Lock()
+	oldProxies = proxies
+	oldProviders = providers
 	proxies = newProxies
 	providers = newProviders
 	configMux.Unlock()
+	return
 }
 
 func UpdateListeners(newListeners map[string]C.InboundListener) {
@@ -637,10 +644,14 @@ func handleTCPConn(connCtx C.ConnContext) {
 
 	var peekBytes []byte
 	var peekLen int
+	// Chains of a conn that was dialed but failed its handshake: the real
+	// chain of the last attempt, recorded instead of re-resolving the groups.
+	var handshakeChains, handshakeProviderChains C.Chain
 
 	ctx, cancel := tcpConnectContext(context.Background())
 	defer cancel()
 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
+		handshakeChains, handshakeProviderChains = nil, nil
 		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
 		if err != nil {
 			return
@@ -656,6 +667,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 							return
 						}
 					}
+					handshakeChains, handshakeProviderChains = remoteConn.Chains(), remoteConn.ProviderChains()
 					remoteConn = nil
 				}
 			}()
@@ -685,7 +697,11 @@ func handleTCPConn(connCtx C.ConnContext) {
 		logMetadataErr(metadata, rule, proxy, err)
 	})
 	if err != nil {
-		recordFailedDial(metadata, dialMetadata, rule, proxy, err, dialStart)
+		if handshakeChains != nil {
+			recordFailedChains(metadata, rule, handshakeChains, handshakeProviderChains, err, dialStart)
+		} else {
+			recordFailedDial(metadata, dialMetadata, rule, proxy, err, dialStart)
+		}
 		return
 	}
 	logMetadata(metadata, rule, remoteConn)
@@ -714,7 +730,27 @@ func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err
 	}
 }
 
-func resolveProxyChain(proxy C.ProxyAdapter, metadata *C.Metadata) (chains C.Chain, providerChains C.Chain) {
+// dialedMemberReporter is implemented by dial errors of groups that pick a
+// member per dial (load-balance): it names the member really dialed.
+type dialedMemberReporter interface {
+	DialGroup() string
+	DialedMember() C.Proxy
+}
+
+// dialedMember returns the member that group really dialed for err, or nil.
+func dialedMember(err error, group string) C.Proxy {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if reporter, ok := err.(dialedMemberReporter); ok && reporter.DialGroup() == group {
+			return reporter.DialedMember()
+		}
+	}
+	return nil
+}
+
+// resolveProxyChain walks the groups from proxy. A group that reported in
+// dialErr which member it dialed is followed to that member; the others are
+// re-resolved with Unwrap(metadata, false).
+func resolveProxyChain(proxy C.ProxyAdapter, metadata *C.Metadata, dialErr error) (chains C.Chain, providerChains C.Chain) {
 	if proxy == nil {
 		return C.Chain{}, C.Chain{}
 	}
@@ -731,7 +767,10 @@ func resolveProxyChain(proxy C.ProxyAdapter, metadata *C.Metadata) (chains C.Cha
 		seen[name] = struct{}{}
 		names = append(names, name)
 		providers = append(providers, cur.ProxyInfo().ProviderName)
-		next := cur.Unwrap(metadata, false)
+		next := dialedMember(dialErr, name)
+		if next == nil {
+			next = cur.Unwrap(metadata, false)
+		}
 		if next == nil {
 			break
 		}
@@ -755,7 +794,14 @@ func recordFailedDial(metadata, dialMetadata *C.Metadata, rule C.Rule, proxy C.P
 	if unwrapMeta == nil {
 		unwrapMeta = metadata
 	}
-	chains, providerChains := resolveProxyChain(proxy, unwrapMeta)
+	chains, providerChains := resolveProxyChain(proxy, unwrapMeta, err)
+	recordFailedChains(metadata, rule, chains, providerChains, err, start)
+}
+
+func recordFailedChains(metadata *C.Metadata, rule C.Rule, chains, providerChains C.Chain, err error, start time.Time) {
+	if err == nil {
+		return
+	}
 	// Intentional REJECT / REJECT-DROP blocks are policy decisions, not broken dials.
 	for _, hop := range chains {
 		if hop == "REJECT" || hop == "REJECT-DROP" {

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/httputils"
@@ -98,6 +99,7 @@ type httpSession struct {
 	connected   chan struct{}
 	once        sync.Once
 	pending     bool
+	downloading atomic.Bool // set by the session's one download request
 }
 
 func newHTTPSession(maxPackets int) *httpSession {
@@ -512,6 +514,14 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// stream-up/packet-up download: GET /path/{session}
 	if r.Method == http.MethodGet && sessionId != "" && seqStr == "" && h.allowSessionDownload() {
+		// A session has one download. A second one would share the upload queue
+		// with the first and tear the session down when it ends: refuse it and
+		// leave the session alone.
+		if !currentSession.downloading.CompareAndSwap(false, true) {
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		h.markConnected(currentSession)
 
 		// magic header instructs nginx + apache to not buffer response body

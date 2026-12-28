@@ -1,6 +1,7 @@
 package net
 
 import (
+	"errors"
 	"io"
 	"net"
 
@@ -67,9 +68,12 @@ type CountFunc = network.CountFunc
 
 var Pipe = deadline.Pipe
 
+// closeWrite ends the sending side, or the connection when it has no such thing.
 func closeWrite(writer io.Closer) error {
 	if c, ok := common.Cast[network.WriteCloser](writer); ok {
-		return c.CloseWrite()
+		if err := c.CloseWrite(); !errors.Is(err, ErrNoHalfClose) && !errors.Is(err, ErrQuietHalfClose) {
+			return err
+		}
 	}
 	return writer.Close()
 }
@@ -83,8 +87,9 @@ func Relay(leftConn, rightConn net.Conn) {
 	}()
 
 	ch := make(chan struct{})
+	half := new(halfClose) // P86
 	go func() {
-		_, err := copyConn(leftConn, rightConn)
+		_, err := copyConn(leftConn, half.countAnswer(rightConn))
 		if err == nil {
 			_ = closeWrite(leftConn)
 		} else {
@@ -93,9 +98,9 @@ func Relay(leftConn, rightConn net.Conn) {
 		close(ch)
 	}()
 
-	_, err := copyConn(rightConn, leftConn)
+	_, err := copyConn(rightConn, half.countRequest(leftConn))
 	if err == nil {
-		_ = closeWrite(rightConn)
+		half.finish(rightConn, ch)
 	} else {
 		_ = rightConn.Close()
 	}

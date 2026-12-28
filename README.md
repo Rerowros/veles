@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/veles/hero.svg" alt="Veles: ядро на базе Mihomo v1.19.34, 18 улучшений, лицензия GPL-3.0" width="100%">
+  <img src="docs/veles/hero.svg" alt="Veles: ядро на базе Mihomo, лицензия GPL-3.0" width="100%">
 </p>
 
 <p align="center">
@@ -65,14 +65,16 @@ go build -tags with_gvisor -trimpath -ldflags "-s -w" -o veles .
 
 ## Авторы и лицензия
 
-Veles выпускается под лицензией [GPL-3.0](LICENSE), как и Mihomo. Это изменённая версия Mihomo v1.19.34, изменения от 4, 10, 11, 14, 20, 21 ноября и 1 декабря 2026 года. Проект не связан с MetaCubeX и XTLS, ошибки этой сборки не надо отправлять авторам Mihomo.
+Veles выпускается под лицензией [GPL-3.0](LICENSE), как и Mihomo. Это изменённая версия Mihomo v1.19.36, изменения от 4, 10, 11, 14, 20, 21 ноября, 1 и 29 декабря 2026 года. Проект не связан с MetaCubeX и XTLS, ошибки этой сборки не надо отправлять авторам Mihomo.
 
 Спасибо проектам, код которых здесь использован:
 
-- [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo): основа ядра;
-- [XTLS/Xray-core](https://github.com/XTLS/Xray-core), лицензия MPL-2.0: транспорт xdrive (P9), подробнее в [NOTICE](transport/xdrive/NOTICE.md), и образец для нарезки ClientHello (P19);
+- [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo): основа ядра, P104 и P105 (автор xunnychen);
+- [XTLS/Xray-core](https://github.com/XTLS/Xray-core), лицензия MPL-2.0: транспорт xdrive (P9), подробнее в [NOTICE](transport/xdrive/NOTICE.md), образец для нарезки ClientHello (P19), P48 (автор Vadim Isakov) и вид HTTP/2 как у браузера (P89, файлы под MPL-2.0 в [third_party/http](third_party/http));
 - [legiz-ru/Prizrak-Core](https://github.com/legiz-ru/Prizrak-Core): P1, P15, P38 (снимки Firefox) и P40, автор Jolymmiles;
 - [Nemu-x/ClashFest](https://github.com/Nemu-x/ClashFest): идея P6;
 - [Nemu-x/SlothClash](https://github.com/Nemu-x/SlothClash): P37, P38, P39 и P41;
-- [getmikan/Citrus](https://github.com/getmikan/Citrus): части P8 и P10, P12, P13, P14, P16, P17 и P39;
+- [getmikan/Citrus](https://github.com/getmikan/Citrus): части P8 и P10, P12, P13, P14, P16, P17, P39 и P102;
+- [hufrea/byedpi](https://github.com/hufrea/byedpi): идеи P56 и P67;
+- [MetaCubeX/sing-mux](https://github.com/MetaCubeX/sing-mux) и [MetaCubeX/http](https://github.com/MetaCubeX/http): изменённые копии в `third_party`;
 - [refraction-networking/utls](https://github.com/refraction-networking/utls) и [metacubex/utls](https://github.com/metacubex/utls): отпечатки TLS.

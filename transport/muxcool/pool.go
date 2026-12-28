@@ -6,6 +6,9 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"github.com/metacubex/mihomo/component/dialreport"
+	"github.com/metacubex/mihomo/component/netchange"
 )
 
 const (
@@ -16,6 +19,8 @@ const (
 )
 
 var ErrPoolClosed = errors.New("mux.cool pool is closed")
+
+var errNilCarrier = errors.New("mux.cool carrier dialer returned no connection")
 
 type Timer interface {
 	Stop() bool
@@ -102,6 +107,9 @@ func (p *Pool) openContext(
 	globalID [8]byte,
 	packet bool,
 ) (openedSession, error) {
+	// A check asks whether the server takes new connections. A carrier that went silent says
+	// nothing about that, and the pool leaves it by itself after silentCarrierTimeout (P77).
+	fresh := dialreport.WantsFresh(ctx)
 	for {
 		if err := context.Cause(ctx); err != nil {
 			return openedSession{}, err
@@ -112,14 +120,11 @@ func (p *Pool) openContext(
 			return openedSession{}, ErrPoolClosed
 		}
 
-		for _, worker := range p.workers {
-			conn, err := openWorkerSession(worker, ctx, destination, port, globalID, packet, p.options.FirstPayloadTimeout)
-			if err != nil {
-				continue
+		if !fresh {
+			if opened, ok := p.reuseLocked(ctx, destination, port, globalID, packet, false); ok {
+				p.mu.Unlock()
+				return opened, nil
 			}
-			p.stopIdleLocked(worker)
-			p.mu.Unlock()
-			return conn, nil
 		}
 
 		if dialing := p.dialing; dialing != nil {
@@ -140,6 +145,11 @@ func (p *Pool) openContext(
 			var capacityWait <-chan struct{}
 			lease, capacityWait = p.options.CarrierLimiter.tryAcquire()
 			if lease == nil {
+				// No room for a fresh carrier: a silent or stuck one is still better than waiting.
+				if opened, ok := p.reuseLocked(ctx, destination, port, globalID, packet, true); ok {
+					p.mu.Unlock()
+					return opened, nil
+				}
 				changed := p.changed
 				done := p.done
 				p.mu.Unlock()
@@ -162,8 +172,12 @@ func (p *Pool) openContext(
 		p.dialCancel = cancel
 		p.mu.Unlock()
 
+		network := netchange.Epoch()
 		carrier, err := p.dial(dialCtx)
 		cancel()
+		if err == nil && carrier == nil {
+			err = errNilCarrier
+		}
 		if err != nil {
 			if carrier != nil {
 				_ = carrier.Close()
@@ -192,6 +206,7 @@ func (p *Pool) openContext(
 		}
 
 		worker := newCarrierWorker(carrier, p.options.MaxConcurrency, p.options.MaxConnections, p.removeWorker)
+		worker.network = network
 		worker.onIdle = p.scheduleIdle
 		if p.options.CarrierLimiter.limited() {
 			worker.onAvailable = p.signalAvailable
@@ -207,6 +222,31 @@ func (p *Pool) openContext(
 		worker.close(err)
 		return openedSession{}, err
 	}
+}
+
+// reuseLocked opens a session on an existing carrier. Carriers that are silent or
+// stuck behind a paused download, or left from the network before a change, are
+// skipped unless silent is set.
+func (p *Pool) reuseLocked(
+	ctx context.Context,
+	destination string,
+	port uint16,
+	globalID [8]byte,
+	packet bool,
+	silent bool,
+) (openedSession, bool) {
+	for _, worker := range p.workers {
+		if !silent && (worker.network != netchange.Epoch() || worker.silent() || worker.stalled()) {
+			continue
+		}
+		opened, err := openWorkerSession(worker, ctx, destination, port, globalID, packet, p.options.FirstPayloadTimeout)
+		if err != nil {
+			continue
+		}
+		p.stopIdleLocked(worker)
+		return opened, true
+	}
+	return openedSession{}, false
 }
 
 func (p *Pool) signalAvailable(*carrierWorker) {

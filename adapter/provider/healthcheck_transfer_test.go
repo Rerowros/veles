@@ -9,6 +9,7 @@ import (
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/ca"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 )
@@ -119,6 +120,9 @@ func TestTransferCheckDoesNotHoldLockAcrossNetworkProbe(t *testing.T) {
 }
 
 func TestTransferTaskUsesGroupTimeoutWithoutHoldingProviderLock(t *testing.T) {
+	// The first transfer loads the global CA pool before it dials, which takes
+	// longer than the waits below under -race: load it before the timed part.
+	_ = ca.GetCertPool()
 	entered := make(chan struct{}, 1)
 	base := outbound.NewBase(outbound.BaseOption{Name: "blocking", Type: C.Direct})
 	proxy := adapter.NewProxy(&blockingTransferAdapter{Base: base, entered: entered})
@@ -127,16 +131,17 @@ func TestTransferTaskUsesGroupTimeoutWithoutHoldingProviderLock(t *testing.T) {
 	hc.registerTransferHealthCheckTask("https://timeout.test/body", nil, "", 300, transfer)
 
 	done := make(chan struct{})
-	start := time.Now()
 	go func() {
 		hc.check()
 		close(done)
 	}()
 	select {
 	case <-entered:
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("transfer dial did not start")
 	}
+	// the timeouts are measured from the dial, not from the start of check
+	start := time.Now()
 	select {
 	case <-done:
 	case <-time.After(1500 * time.Millisecond):

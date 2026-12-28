@@ -3,6 +3,7 @@ package httputils
 import (
 	"context"
 	"net"
+	"sync"
 
 	C "github.com/metacubex/mihomo/constant"
 
@@ -36,10 +37,13 @@ func SetAddrFromRequest(addr *NetAddr, request *http.Request) {
 }
 
 func NewAddrContext(addr *NetAddr, ctx context.Context) context.Context {
+	var once sync.Once // a request repeated on another connection must not race with the readers of addr
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(connInfo httptrace.GotConnInfo) {
-			addr.localAddr = connInfo.Conn.LocalAddr()
-			addr.remoteAddr = connInfo.Conn.RemoteAddr()
+			once.Do(func() {
+				addr.localAddr = connInfo.Conn.LocalAddr()
+				addr.remoteAddr = connInfo.Conn.RemoteAddr()
+			})
 		},
 	})
 }

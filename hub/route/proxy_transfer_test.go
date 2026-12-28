@@ -130,6 +130,24 @@ func TestProxyTransferTimeoutAndStallBoundaries(t *testing.T) {
 	}
 }
 
+// Without an explicit stall, a short timeout must still report a node frozen
+// mid-body as stalled (503), not as a timeout (504).
+func TestProxyTransferDefaultStallFitsShortTimeout(t *testing.T) {
+	proxy := newTransferServer(t, 32<<10, 16<<10, true)
+	values := transferValues()
+	values.Set("timeout", "1000")
+	values.Del("stall")
+	code, body := callTransfer(t, proxy, values)
+	if code != 503 || !strings.Contains(body["message"].(string), "stalled") {
+		t.Fatalf("frozen with timeout=1000 and default stall: HTTP %d %v", code, body)
+	}
+	// A complete node is unaffected by the shorter default stall.
+	complete := newTransferServer(t, 32<<10, 0, true)
+	if code, body := callTransfer(t, complete, values); code != 200 {
+		t.Fatalf("complete with timeout=1000 and default stall: HTTP %d %v", code, body)
+	}
+}
+
 func TestProxyTransferHTTP1StatusAndCertificate(t *testing.T) {
 	proxy := newTransferServer(t, 8192, 0, false)
 	for _, tc := range []struct {
@@ -160,6 +178,46 @@ func TestProxyTransferHTTP1StatusAndCertificate(t *testing.T) {
 				t.Fatalf("protocol %v", body["protocol"])
 			}
 		})
+	}
+}
+
+// A failure says whether the proxy itself did not connect or the target gave no good answer through it:
+// only the second one is worth another probe host.
+func TestProxyTransferFailureStage(t *testing.T) {
+	stage := func(proxy C.Proxy, change func(url.Values)) (int, any) {
+		values := transferValues()
+		change(values)
+		code, body := callTransfer(t, proxy, values)
+		return code, body["stage"]
+	}
+	none := func(url.Values) {}
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := closed.Addr().String()
+	_ = closed.Close()
+	base := outbound.NewBase(outbound.BaseOption{Name: "transfer-dead", Type: C.Direct})
+	dead := adapter.NewProxy(&transferDialAdapter{Base: base, address: address})
+	if code, got := stage(dead, none); code == 200 || got != "dial" {
+		t.Fatalf("proxy down: HTTP %d stage %v", code, got)
+	}
+	frozen := newTransferServer(t, 32<<10, 16<<10, true)
+	if code, got := stage(frozen, none); code != 503 || got != "request" {
+		t.Fatalf("frozen: HTTP %d stage %v", code, got)
+	}
+	complete := newTransferServer(t, 32<<10, 0, true)
+	if code, got := stage(complete, func(v url.Values) { v.Set("url", "https://invalid.example/body") }); code != 503 || got != "request" {
+		t.Fatalf("certificate: HTTP %d stage %v", code, got)
+	}
+	if code, got := stage(complete, func(v url.Values) { v.Set("expected", "204") }); code != 503 || got != "request" {
+		t.Fatalf("status: HTTP %d stage %v", code, got)
+	}
+	if code, got := stage(complete, none); code != 200 || got != nil {
+		t.Fatalf("success: HTTP %d stage %v", code, got)
+	}
+	if code, got := stage(complete, func(v url.Values) { v.Set("url", "http://127.0.0.1/body") }); code != 400 || got != nil {
+		t.Fatalf("bad request: HTTP %d stage %v", code, got)
 	}
 }
 

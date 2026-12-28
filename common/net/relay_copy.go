@@ -37,6 +37,11 @@ const shortReadsToShrink = 2
 // an idle connection holds none.
 const largeReadSize = 65535
 
+// WatchingReader is a source that has to see the first bytes itself and gives
+// way to its upstream later. Unlike ReaderPossiblyReplaceable there is no limit
+// on the number of reads: the source knows when it has seen enough (P68).
+type WatchingReader interface{ ReaderWatching() bool }
+
 // copyConn is bufio.Copy with another fallback for sources that cannot wait
 // for data without a buffer. bufio.Copy ends in bufio.CopyExtendedWithPool for
 // a source that is neither a socket nor a read waiter of its own, such as a
@@ -77,11 +82,15 @@ func copyConn(destination io.Writer, source io.Reader) (n int64, err error) {
 		}
 		replaceableReader, isReaderPossiblyReplaceable := source.(network.ReaderPossiblyReplaceable)
 		replaceableWriter, isWriterPossiblyReplaceable := destination.(network.WriterPossiblyReplaceable)
+		watching, isWatching := source.(WatchingReader)
+		isWatching = isWatching && watching.ReaderWatching()
 		// Same condition (and operator precedence) as bufio.Copy.
-		if possibly != 0 &&
+		if isWatching || possibly != 0 &&
 			(isReaderPossiblyReplaceable && replaceableReader.ReaderPossiblyReplaceable()) ||
 			(isWriterPossiblyReplaceable && replaceableWriter.WriterPossiblyReplaceable()) {
-			possibly--
+			if !isWatching {
+				possibly--
+			}
 			_n, err = copyOnce(destination, source, readCounters, writeCounters, &sizing)
 			n += _n
 			if err != nil {

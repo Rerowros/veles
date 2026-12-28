@@ -114,7 +114,9 @@ func (f *serverPacketFlow) attach(carrier *serverCarrier, id uint16) (*serverPac
 	f.mu.Unlock()
 
 	if previous != nil {
-		previous.finish(nil, true)
+		// attach runs on the new carrier's read loop; the previous carrier
+		// may be congested, so its End is queued.
+		previous.finishFromReader(nil)
 	}
 	return attachment, nil
 }
@@ -379,15 +381,27 @@ func (a *serverPacketAttachment) writePacket(payload []byte, destination M.Socks
 }
 
 func (a *serverPacketAttachment) finish(cause error, sendEnd bool) {
+	a.finishWithEnd(cause, endModeOf(sendEnd))
+}
+
+func (a *serverPacketAttachment) finishFromReader(cause error) {
+	a.finishWithEnd(cause, endQueued)
+}
+
+func (a *serverPacketAttachment) finishWithEnd(cause error, end endMode) {
 	a.closeOnce.Do(func() {
 		a.carrier.removeSession(a.id, a)
 		a.flow.detach(a, cause)
-		if sendEnd {
+		if end != endNone {
 			option := Option(0)
 			if cause != nil && !errors.Is(cause, net.ErrClosed) && !errors.Is(cause, context.Canceled) {
 				option = OptionError
 			}
-			_ = a.carrier.writeFrame(Frame{SessionID: a.id, Status: StatusEnd, Option: option})
+			if end == endQueued {
+				a.carrier.queueEnd(a.id, option)
+			} else {
+				_ = a.carrier.writeFrame(Frame{SessionID: a.id, Status: StatusEnd, Option: option})
+			}
 		}
 	})
 }

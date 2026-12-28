@@ -15,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/xsync"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/dialreport"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 
@@ -197,7 +198,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 	unifiedDelay := UnifiedDelay.Load()
 
 	start := time.Now()
-	instance, err := p.DialContext(ctx, &addr)
+	instance, err := p.DialContext(dialreport.Fresh(ctx), &addr) // P73
 	if err != nil {
 		return
 	}
@@ -245,6 +246,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 	}
 
 	_ = resp.Body.Close()
+	delay := time.Since(start)
 
 	if unifiedDelay {
 		second := time.Now()
@@ -254,7 +256,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		if ignoredErr == nil {
 			resp = secondResp
 			_ = resp.Body.Close()
-			start = second
+			delay = time.Since(second)
 		} else {
 			if strings.HasPrefix(url, "http://") {
 				log.Errorln("%s failed to get the second response from %s: %s", p.Name(), RedactURLForLog(url), RedactErrorURLs(ignoredErr))
@@ -264,7 +266,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 	}
 
 	satisfied = resp != nil && (expectedStatus == nil || expectedStatus.Check(uint16(resp.StatusCode)))
-	t = uint16(time.Since(start) / time.Millisecond)
+	t = uint16(delay / time.Millisecond)
 	if t == 0 {
 		// a zero delay means a failed test to callers, so report a test
 		// that completed in under a millisecond as 1 ms

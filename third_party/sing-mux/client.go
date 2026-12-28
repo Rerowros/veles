@@ -28,6 +28,18 @@ type Client struct {
 	access         sync.Mutex
 	connections    list.List[abstractSession]
 	brutal         BrutalOptions
+	epoch          func() uint32
+}
+
+// epochSession remembers the network its connection was dialed in.
+type epochSession struct {
+	abstractSession
+	epoch uint32
+}
+
+func (c *Client) stale(session abstractSession) bool {
+	s, ok := session.(epochSession)
+	return ok && s.epoch != c.epoch()
 }
 
 type Options struct {
@@ -40,6 +52,9 @@ type Options struct {
 	Padding        bool
 	TCPTimeout     time.Duration
 	Brutal         BrutalOptions
+	// Epoch counts the changes of the network. A connection from before a change gets no
+	// new streams and is closed once it has none. Optional.
+	Epoch func() uint32
 }
 
 type BrutalOptions struct {
@@ -58,6 +73,7 @@ func NewClient(options Options) (*Client, error) {
 		padding:        options.Padding,
 		tcpTimeout:     options.TCPTimeout,
 		brutal:         options.Brutal,
+		epoch:          options.Epoch,
 	}
 	if client.dialer == nil {
 		client.dialer = N.SystemDialer
@@ -153,14 +169,17 @@ func (c *Client) offer(ctx context.Context) (abstractSession, error) {
 
 	var sessions []abstractSession
 	for element := c.connections.Front(); element != nil; {
-		if element.Value.IsClosed() {
+		stale := c.stale(element.Value)
+		if element.Value.IsClosed() || stale && element.Value.NumStreams() == 0 {
 			element.Value.Close()
 			nextElement := element.Next()
 			c.connections.Remove(element)
 			element = nextElement
 			continue
 		}
-		sessions = append(sessions, element.Value)
+		if !stale {
+			sessions = append(sessions, element.Value)
+		}
 		element = element.Next()
 	}
 	if c.brutal.Enabled {
@@ -192,6 +211,10 @@ func (c *Client) offer(ctx context.Context) (abstractSession, error) {
 func (c *Client) offerNew(ctx context.Context) (abstractSession, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.tcpTimeout)
 	defer cancel()
+	var epoch uint32
+	if c.epoch != nil {
+		epoch = c.epoch()
+	}
 	conn, err := c.dialer.DialContext(ctx, N.NetworkTCP, Destination)
 	if err != nil {
 		return nil, err
@@ -222,6 +245,9 @@ func (c *Client) offerNew(ctx context.Context) (abstractSession, error) {
 			session.Close()
 			return nil, E.Cause(err, "brutal exchange")
 		}
+	}
+	if c.epoch != nil {
+		session = epochSession{session, epoch}
 	}
 	c.connections.PushBack(session)
 	return session, nil

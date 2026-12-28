@@ -13,6 +13,10 @@ import (
 var (
 	HelloFirefox156 = UClientHelloID{Client: utls.HelloFirefox_148.Client, Version: "156"}
 	HelloFirefox160 = UClientHelloID{Client: utls.HelloFirefox_148.Client, Version: "160"}
+
+	// HelloFirefoxAuto is what "firefox" means (P78). Firefox 148 of uTLS is
+	// kept as "firefox148".
+	HelloFirefoxAuto = HelloFirefox160
 )
 
 // firefox160Spec returns a fresh spec because uTLS mutates presets while
