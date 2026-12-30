@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
@@ -35,11 +34,10 @@ import (
 )
 
 type Listener struct {
-	closed    atomic.Bool
+	closed    bool
 	config    LC.VmessServer
 	listeners []net.Listener
 	service   *vmess.Service[string]
-	handler   *sing.ListenerHandler
 }
 
 var _listener *Listener
@@ -92,13 +90,13 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		return nil, err
 	}
 
-	sl = &Listener{config: config, service: service, handler: h}
+	sl = &Listener{false, config, nil, service}
 
 	httpServer := http.Server{
 		IdleTimeout: 30 * time.Second,
 		Protocols:   new(http.Protocols),
 	}
-	tlsConfig := &tls.Config{Time: ntp.Now, MinVersion: tls.VersionTLS12}
+	tlsConfig := &tls.Config{Time: ntp.Now}
 	var shadowTLSBuilder *shadowtls.Builder
 	var restlsBuilder *restls.Builder
 	var jlsBuilder *jls.Builder
@@ -207,9 +205,9 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 			if err != nil {
 				if errors.Is(err, mihomoVMess.ErrNotWebSocketUpgrade) {
 					http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
-				} else {
-					http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+					return
 				}
+				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
 			sl.HandleConn(conn, tunnel, additions...)
@@ -296,7 +294,7 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 			for {
 				c, err := l.Accept()
 				if err != nil {
-					if sl.closed.Load() {
+					if sl.closed {
 						break
 					}
 					continue
@@ -311,7 +309,7 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 }
 
 func (l *Listener) Close() error {
-	l.closed.Store(true)
+	l.closed = true
 	var retErr error
 	for _, lis := range l.listeners {
 		err := lis.Close()
@@ -321,9 +319,6 @@ func (l *Listener) Close() error {
 	}
 	err := l.service.Close()
 	if err != nil {
-		retErr = err
-	}
-	if err := l.handler.Close(); err != nil {
 		retErr = err
 	}
 	return retErr

@@ -7,13 +7,31 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/metacubex/mihomo/common/pool"
 )
 
 type sessionOwner interface {
 	// writeFrame consumes frame and its payload before returning.
 	writeFrame(Frame) error
+	// queueEnd sends End for a session without blocking the caller.
+	queueEnd(id uint16, option Option)
+	// hasOtherSessions reports whether the carrier has a live session
+	// besides id.
+	hasOtherSessions(id uint16) bool
 	removeSession(uint16)
 }
+
+// downlinkStallTimeout bounds how long the carrier read loop waits for room in
+// one session's downlink queue. mux.cool has no per-stream flow control, so a
+// local reader that stops reading would stall every session of the carrier
+// (head-of-line, as in Xray). After the timeout the stuck session is closed
+// with End+Error and the frame is dropped, but only when the carrier has
+// another live session to unblock; the only session keeps plain
+// backpressure. A reader that is slow but still reading is not affected.
+var downlinkStallTimeout = 30 * time.Second
+
+var errDownlinkStalled = errors.New("mux.cool session reader stalled")
 
 type workerSession interface {
 	deliverDecodedFrame(decodedFrame) error
@@ -94,6 +112,11 @@ func (m *downlinkMessage) releasePayload() {
 	m.payload = nil
 	m.payloadPooled = false
 }
+
+const (
+	downlinkJoinSize = 64 * 1024
+	maxJoinedFrame   = MaxPayloadSize // a larger frame only makes the buffer grow
+)
 
 var sessionBufferPool = sync.Pool{
 	New: func() any { return new([MaxPayloadSize]byte) },
@@ -197,6 +220,7 @@ func (s *session) runDownlink() {
 	for {
 		select {
 		case message := <-s.downlink:
+			message = s.joinQueued(message)
 			err := writeFull(s.peer, message.payload)
 			message.releasePayload()
 			if err != nil {
@@ -211,6 +235,34 @@ func (s *session) runDownlink() {
 			return
 		}
 	}
+}
+
+// joinQueued appends what already waits in the queue to message, up to
+// downlinkJoinSize, and never waits for more (P58). Xray sends 8 KiB
+// frames, and passing them on one by one costs a pipe hand-over and a system
+// call each. Only runDownlink reads the queue, so the order holds.
+func (s *session) joinQueued(message downlinkMessage) downlinkMessage {
+	if message.terminal || len(message.payload) == 0 || len(s.downlink) == 0 {
+		return message
+	}
+	joined := pool.Get(downlinkJoinSize)[:0]
+	joined = append(joined, message.payload...)
+	message.releasePayload()
+	for len(joined)+maxJoinedFrame <= downlinkJoinSize {
+		select {
+		case next := <-s.downlink:
+			joined = append(joined, next.payload...)
+			message.terminal, message.cause = next.terminal, next.cause
+			next.releasePayload()
+			if !message.terminal {
+				continue
+			}
+		default:
+		}
+		break
+	}
+	message.payload, message.payloadPooled = joined, true
+	return message
 }
 
 func (s *session) deliver(payload []byte) error {
@@ -261,6 +313,31 @@ func (s *session) enqueueDownlink(message downlinkMessage) error {
 	case <-s.done:
 		message.releasePayload()
 		return net.ErrClosed
+	default:
+	}
+	timer := time.NewTimer(downlinkStallTimeout)
+	defer timer.Stop()
+	for {
+		select {
+		case s.downlink <- message:
+			return nil
+		case <-s.done:
+			message.releasePayload()
+			return net.ErrClosed
+		case <-timer.C:
+			if !s.owner.hasOtherSessions(s.id) {
+				// Nobody else waits on this carrier: keep backpressure.
+				timer.Reset(downlinkStallTimeout)
+				continue
+			}
+			message.releasePayload()
+			// Called from the carrier read loop: the End goes through the
+			// owner's queue instead of a blocking write.
+			if s.finish(errDownlinkStalled, false) {
+				s.owner.queueEnd(s.id, OptionError)
+			}
+			return net.ErrClosed
+		}
 	}
 }
 
@@ -268,14 +345,17 @@ func (s *session) closeCarrier(cause error) {
 	s.finish(cause, false)
 }
 
-func (s *session) finish(cause error, sendEnd bool) {
+// finish reports whether this call closed the session. The session is closed
+// before its End is written: the write waits while the carrier is full, and
+// until done is closed the carrier read loop waits for this session, which
+// nobody reads any more, and with it every other session.
+func (s *session) finish(cause error, sendEnd bool) bool {
+	finished := false
 	s.closeOnce.Do(func() {
+		finished = true
 		s.causeMu.Lock()
 		s.cause = cause
 		s.causeMu.Unlock()
-		if sendEnd {
-			_ = s.owner.writeFrame(Frame{SessionID: s.id, Status: StatusEnd})
-		}
 		close(s.done)
 		_ = s.peer.Close()
 		// A clean remote End is represented by closing the peer side only. That
@@ -284,8 +364,14 @@ func (s *session) finish(cause error, sendEnd bool) {
 		if cause != nil || sendEnd {
 			_ = s.client.Close()
 		}
-		s.owner.removeSession(s.id)
 	})
+	if finished {
+		if sendEnd {
+			_ = s.owner.writeFrame(Frame{SessionID: s.id, Status: StatusEnd})
+		}
+		s.owner.removeSession(s.id)
+	}
+	return finished
 }
 
 func (s *session) terminalCause() error {

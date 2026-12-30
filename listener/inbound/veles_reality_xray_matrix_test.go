@@ -178,8 +178,12 @@ func velesMatrixStartOpenSSLTarget(t *testing.T, opensslBinary, groups string) s
 	port := vmessInteropReserveTCPPort(t)
 	address := net.JoinHostPort("127.0.0.1", fmt.Sprint(port.Port()))
 	ctx, cancel := context.WithCancel(context.Background())
+	// -servername makes it answer the server_name extension, as nginx does. Xray since 26.10.21
+	// needs those 4 bytes in the EncryptedExtensions of the target ("padding: -4" in its
+	// log otherwise), whatever the client is.
 	cmd := exec.CommandContext(ctx, opensslBinary, "s_server", "-accept", address,
-		"-cert", certPath, "-key", keyPath, "-tls1_3", "-groups", groups, "-www", "-quiet")
+		"-cert", certPath, "-key", keyPath, "-cert2", certPath, "-key2", keyPath, "-servername", "localhost",
+		"-tls1_3", "-groups", groups, "-www", "-quiet")
 	var output bytes.Buffer
 	cmd.Stdout = &output
 	cmd.Stderr = &output

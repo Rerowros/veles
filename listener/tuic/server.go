@@ -4,7 +4,6 @@ import (
 	"context"
 	"net"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
@@ -25,27 +24,10 @@ import (
 	"golang.org/x/exp/slices"
 )
 
-// Per-connection QUIC stream limits. Streams over the limit are not refused:
-// QUIC flow control (MAX_STREAMS) makes the client wait for a stream to close.
-//
-//   - Bidirectional streams carry one TCP relay each. The mihomo client opens
-//     at most max-open-streams (100 by default) per connection before dialing
-//     another one; single-connection clients get room for 2048 concurrent TCP
-//     connections, far more than a phone or a home router uses.
-//   - Unidirectional streams carry the authentication, heartbeats, dissociate
-//     commands and, in the "quic" UDP relay mode, one stream per UDP packet.
-//     Each lives for well under an RTT, so 2048 credits allow ~2048 packets
-//     per RTT of UDP-over-stream.
-//
-// Before authentication the server additionally bounds the handlers it runs
-// per connection (see transport/tuic preAuthMaxStreams).
-const (
-	ServerMaxIncomingStreams    = 2048
-	ServerMaxIncomingUniStreams = 2048
-)
+const ServerMaxIncomingStreams = (1 << 32) - 1
 
 type Listener struct {
-	closed       atomic.Bool
+	closed       bool
 	config       LC.TuicServer
 	udpListeners []net.PacketConn
 	servers      []*tuic.Server
@@ -115,7 +97,7 @@ func New(config LC.TuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, additi
 	quicConfig := &quic.Config{
 		MaxIdleTimeout:        time.Duration(config.MaxIdleTime) * time.Millisecond,
 		MaxIncomingStreams:    ServerMaxIncomingStreams,
-		MaxIncomingUniStreams: ServerMaxIncomingUniStreams,
+		MaxIncomingUniStreams: ServerMaxIncomingStreams,
 		EnableDatagrams:       true,
 		Allow0RTT:             true,
 		DisablePathManager:    true, // for port hopping
@@ -191,7 +173,7 @@ func New(config LC.TuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, additi
 		option.Users = users
 	}
 
-	sl := &Listener{config: config}
+	sl := &Listener{false, config, nil, nil}
 
 	for _, addr := range strings.Split(config.Listen, ",") {
 		addr := addr
@@ -218,7 +200,7 @@ func New(config LC.TuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, additi
 		go func() {
 			err := server.Serve()
 			if err != nil {
-				if sl.closed.Load() {
+				if sl.closed {
 					return
 				}
 			}
@@ -229,7 +211,7 @@ func New(config LC.TuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, additi
 }
 
 func (l *Listener) Close() error {
-	l.closed.Store(true)
+	l.closed = true
 	var retErr error
 	for _, lis := range l.servers {
 		err := lis.Close()

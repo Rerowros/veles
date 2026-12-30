@@ -8,6 +8,7 @@ import (
 	"sync"
 	"unsafe"
 
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/once"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/log"
@@ -19,7 +20,6 @@ import (
 )
 
 type Conn = utls.Conn
-type UConn = utls.UConn
 type UClientHelloID = utls.ClientHelloID
 
 const VersionTLS12 = utls.VersionTLS12
@@ -29,8 +29,45 @@ func Client(c net.Conn, config *utls.Config) *Conn {
 	return utls.Client(c, config)
 }
 
+// UConn is a uTLS connection that also ends like the browser of its fingerprint.
+type UConn struct {
+	*utls.UConn
+	silentClose bool
+}
+
+// Close ends the connection. P85: Chrome closes TCP and sends no
+// close_notify, Firefox sends it. The alert is a record of 19 bytes right before
+// the FIN, so it is visible without decryption.
+func (c *UConn) Close() error {
+	if c.silentClose {
+		return c.NetConn().Close()
+	}
+	return c.UConn.Close()
+}
+
+// CloseWrite would send the same alert, and Chrome never ends one side only.
+func (c *UConn) CloseWrite() error {
+	if c.silentClose {
+		return N.ErrQuietHalfClose
+	}
+	return c.UConn.CloseWrite()
+}
+
+// closesSilently reports whether the browser of the fingerprint is built on
+// Chromium. Safari and OkHttp have not been captured and keep the alert.
+func closesSilently(fingerprint UClientHelloID) bool {
+	switch fingerprint.Client {
+	case utls.HelloChrome_Auto.Client, utls.HelloEdge_Auto.Client, utls.Hello360_Auto.Client, utls.HelloQQ_Auto.Client:
+		return true
+	}
+	return false
+}
+
 func UClient(c net.Conn, config *utls.Config, fingerprint UClientHelloID) *UConn {
-	return uClient(c, config, fingerprint) // P20: knows HelloChrome155
+	return &UConn{
+		UConn:       uClient(c, config, fingerprint), // P20: knows HelloChrome155
+		silentClose: closesSilently(fingerprint),
+	}
 }
 
 func Server(c net.Conn, config *utls.Config) *Conn {
@@ -117,7 +154,7 @@ var warnedClientFingerprints sync.Map
 // case-insensitive; empty means DefaultClientFingerprint; an unknown name is
 // logged once and replaced by DefaultClientFingerprint, so a typo does not
 // silently turn into Go crypto/tls. Only "none" returns false: the caller then
-// uses Go crypto/tls. ShadowTLS, JLS, TLSMirror and mlkem-client-fingerprint
+// uses Go crypto/tls. ShadowTLS, JLS and TLSMirror
 // keep using GetFingerprint with their own rules.
 func GetClientFingerprint(clientFingerprint string) (UClientHelloID, bool) {
 	name := strings.ToLower(strings.TrimSpace(clientFingerprint))
@@ -138,8 +175,8 @@ func GetClientFingerprint(clientFingerprint string) (UClientHelloID, bool) {
 }
 
 var fingerprints = map[string]UClientHelloID{
-	"chrome":  HelloChromeAuto, // P20: Chrome 155, as Xray >= 26.11.9
-	"firefox": utls.HelloFirefox_Auto,
+	"chrome":  HelloChromeAuto,  // P20: Chrome 155, as Xray >= 26.11.9
+	"firefox": HelloFirefoxAuto, // P78: Firefox 160
 	"safari":  utls.HelloSafari_Auto,
 	"ios":     utls.HelloIOS_Auto,
 	"android": utls.HelloAndroid_11_OkHttp,
@@ -152,6 +189,7 @@ var fingerprints = map[string]UClientHelloID{
 	"chrome120":        utls.HelloChrome_120,
 	"chrome133":        utls.HelloChrome_133, // P20: what "chrome" was before
 	"chrome155":        HelloChrome155,
+	"firefox148":       utls.HelloFirefox_148, // P78: what "firefox" was before
 	"firefox156":       HelloFirefox156,
 	"firefox160":       HelloFirefox160,
 	"hellofirefox_156": HelloFirefox156,

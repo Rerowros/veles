@@ -235,7 +235,7 @@ func newVelesTestWriter(t *testing.T, cfg *Config, addr string, alpn []string, m
 			return d.DialContext(ctx, "tcp", addr)
 		},
 		func(ctx context.Context, conn net.Conn, isH2 bool) (net.Conn, error) { return conn, nil },
-		nil, alpn, 0)
+		nil, alpn, 0, 0)
 	rec := &velesRecordingTransport{inner: inner, cfg: cfg}
 	w := newPacketUpWriter(context.Background(), cfg, maxEachPostBytes, interval, "test-session", rec, maxInFlight)
 	return w, rec
@@ -316,6 +316,7 @@ func TestVelesPacketUpConcurrency(t *testing.T) {
 func TestVelesPacketUpSeqOrderAndReassembly(t *testing.T) {
 	for _, tc := range velesPacketUpCases() {
 		t.Run(tc.name, func(t *testing.T) {
+			velesTrackPacketUpBufs(t) // fails on a double return to the pool
 			cfg := tc.cfg()
 			// random delays make the requests complete (and reach the reorder
 			// queue) out of order
@@ -495,6 +496,9 @@ func TestVelesPacketUpThroughput(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow")
 	}
+	if raceEnabled {
+		t.Skip("timing-sensitive; skipped under -race")
+	}
 	for _, tc := range velesPacketUpCases()[:2] { // h2: POST body and GET headers
 		t.Run(tc.name, func(t *testing.T) {
 			measure := func(intervalMs int, n int) float64 {
@@ -563,6 +567,7 @@ func TestVelesPacketUpClientEchoWithServerHandler(t *testing.T) {
 					for m := maxInFlight.Load(); n > m && !maxInFlight.CompareAndSwap(m, n); m = maxInFlight.Load() {
 					}
 					time.Sleep(time.Duration(20+mathrand.Intn(60)) * time.Millisecond)
+					r.Method = http.MethodPost // the mihomo server refuses uploads by GET, Xray takes them
 				}
 				handler.ServeHTTP(w, r)
 			})
@@ -583,7 +588,7 @@ func TestVelesPacketUpClientEchoWithServerHandler(t *testing.T) {
 						return d.DialContext(ctx, "tcp", addr)
 					},
 					func(ctx context.Context, conn net.Conn, isH2 bool) (net.Conn, error) { return conn, nil },
-					nil, nil, 0)
+					nil, nil, 0, 0)
 			}, nil, false)
 			require.NoError(t, err)
 			defer client.Close()

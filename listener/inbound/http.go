@@ -33,7 +33,7 @@ type HTTP struct {
 }
 
 func NewHTTP(options *HTTPOption) (*HTTP, error) {
-	base, err := newStreamBase(&options.BaseOption)
+	base, err := NewBase(&options.BaseOption)
 	if err != nil {
 		return nil, err
 	}

@@ -418,17 +418,63 @@ func (r *Resolver) ClearCache() {
 }
 
 func (r *Resolver) ResetConnection() {
+	r.forgetLookups()
+	r.resetClients()
+}
+
+// forgetLookups is the first half of ResetConnection and never blocks. The network changed: lookups
+// still in flight went out on the old network and may never be answered. Forget them before resetting
+// the clients, which can block (DoH waits for clientMu), so new requests start a fresh lookup right
+// away instead of joining the old ones.
+func (r *Resolver) forgetLookups() {
 	if r != nil {
-		for _, c := range r.main {
-			c.ResetConnection()
+		r.group.Reset()
+		r.defaultResolver.forgetLookups()
+	}
+}
+
+// resetClients is the second half of ResetConnection: it resets every client of the resolver once, all
+// of them at the same time, so a client that blocks does not hold up the others, and waits for them.
+func (r *Resolver) resetClients() {
+	if r != nil {
+		var wg sync.WaitGroup
+		for _, c := range r.uniqueClients() {
+			wg.Add(1)
+			go func(c dnsClient) {
+				defer wg.Done()
+				c.ResetConnection()
+			}(c)
 		}
-		for _, c := range r.fallback {
-			c.ResetConnection()
-		}
-		if dr := r.defaultResolver; dr != nil {
-			dr.ResetConnection()
+		r.defaultResolver.resetClients()
+		wg.Wait()
+		// Forget them again after: a lookup that started while the clients were being reset may be using
+		// a connection from before the change, and requests made after ResetConnection must not join it.
+		r.group.Reset()
+	}
+}
+
+// uniqueClients returns the raw transport clients of main, fallback and policy, each of them once: a
+// policy client is shared by all its domains, and often by main and fallback too.
+func (r *Resolver) uniqueClients() (clients []dnsClient) {
+	seen := make(map[dnsClient]struct{})
+	add := func(c dnsClient) {
+		// Only a raw client can be a map key: clientWithDisableTypes holds a map, hashing it panics.
+		c = unwrapClient(c)
+		if _, ok := seen[c]; !ok {
+			seen[c] = struct{}{}
+			clients = append(clients, c)
 		}
 	}
+	for _, c := range r.main {
+		add(c)
+	}
+	for _, c := range r.fallback {
+		add(c)
+	}
+	for _, p := range r.policy {
+		p.rangeClients(add)
+	}
+	return
 }
 
 type NameServer struct {
@@ -533,9 +579,20 @@ func (rs Resolvers) ClearCache() {
 }
 
 func (rs Resolvers) ResetConnection() {
-	rs.Resolver.ResetConnection()
-	rs.ProxyResolver.ResetConnection()
-	rs.DirectResolver.ResetConnection()
+	// Forget the lookups of all three first: a client that blocks in one must not delay the others.
+	resolvers := []*Resolver{rs.Resolver, rs.ProxyResolver, rs.DirectResolver}
+	for _, r := range resolvers {
+		r.forgetLookups()
+	}
+	var wg sync.WaitGroup
+	for _, r := range resolvers {
+		wg.Add(1)
+		go func(r *Resolver) {
+			defer wg.Done()
+			r.resetClients()
+		}(r)
+	}
+	wg.Wait()
 }
 
 func NewResolverFromClient(client dnsClient) *Resolver {

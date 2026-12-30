@@ -21,7 +21,6 @@ import (
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
 	C "github.com/metacubex/mihomo/constant"
-	"github.com/metacubex/mihomo/hub/metrics"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp"
 	"github.com/metacubex/mihomo/tunnel/statistic"
@@ -62,7 +61,7 @@ type Traffic struct {
 
 type Memory struct {
 	Inuse   uint64 `json:"inuse"`
-	OSLimit uint64 `json:"oslimit"` // the Go runtime memory limit, 0 when unlimited
+	OSLimit uint64 `json:"oslimit"` // maybe we need it in the future
 }
 
 type Config struct {
@@ -166,7 +165,7 @@ var serverCancels sync.Map // *http.Server -> context.CancelFunc
 
 // newServer returns a controller server whose requests carry a context that
 // closeServer cancels. Server.Close ends the connections it tracks, but not
-// the hijacked ones: without it a websocket stream (/events) opened before a
+// the hijacked ones: without it a websocket stream (/logs) opened before a
 // restart of the controller, possibly with another secret, would go on.
 func newServer(handler http.Handler) *http.Server {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -196,8 +195,6 @@ func SetUIPath(path string) {
 func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 	r := chi.NewRouter()
 	cors.Apply(r)
-	r.Get("/healthz", healthAuth(secret, probe(metrics.Live)))
-	r.Get("/readyz", healthAuth(secret, probe(metrics.Ready)))
 	r.Group(func(r chi.Router) {
 		if secret != "" {
 			r.Use(authentication(secret))
@@ -216,18 +213,14 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 		r.Get("/", hello)
 		r.Get("/logs", getLogs)
 		r.Get("/traffic", traffic)
-		r.Get("/traffic/users", trafficUsers)
-		r.Get("/events", getEvents)
 		r.Get("/memory", memory)
-		r.Get("/metrics", getMetrics)
+		r.Get("/readyz", ready)
 		r.Get("/version", version)
 		r.Mount("/configs", configRouter())
 		r.Mount("/proxies", proxyRouter())
 		r.Mount("/group", groupRouter())
 		r.Mount("/rules", ruleRouter())
 		r.Mount("/connections", connectionRouter())
-		r.Mount("/inbounds", inboundRouter())
-		r.Mount("/limits", limitRouter())
 		r.Mount("/providers/proxies", proxyProviderRouter())
 		r.Mount("/providers/rules", ruleProviderRouter())
 		r.Mount("/cache", cacheRouter())
@@ -563,7 +556,7 @@ func memory(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := json.NewEncoder(buf).Encode(Memory{
 			Inuse:   inuse,
-			OSLimit: metrics.MemoryLimit(), // read every tick, the limit can change at runtime
+			OSLimit: 0,
 		}); err != nil {
 			break
 		}

@@ -6,6 +6,8 @@ import (
 	"io"
 	"testing"
 	"time"
+
+	"github.com/metacubex/mihomo/component/dialreport"
 )
 
 // tunnel.handleTCPConn dials with context.WithTimeout(C.DefaultTCPTimeout) and
@@ -82,5 +84,29 @@ func TestWorkerOpenSessionRejectsCancelledContext(t *testing.T) {
 	}
 	if active := worker.activeSessions(); active != 0 {
 		t.Fatalf("active sessions = %d, want 0", active)
+	}
+}
+
+// P77: a check asks whether the server takes new connections, so it does not join a
+// carrier that is already open. With no room for another one it does.
+func TestPoolFreshDialOpensCarrier(t *testing.T) {
+	for _, limited := range []bool{false, true} {
+		dialer := &fakeCarrierDialer{}
+		options, want := testPoolOptions(), 2
+		if limited {
+			options.CarrierLimiter, want = NewCarrierLimiter(1), 1
+		}
+		pool := NewPool(dialer.dial, options)
+		t.Cleanup(func() { _ = pool.Close() })
+		for i, ctx := range []context.Context{context.Background(), context.Background(), dialreport.Fresh(context.Background())} {
+			conn, err := pool.DialContext(ctx, "site.example", 80)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			if got := pool.workerCount(); i < 2 && got != 1 || i == 2 && got != want {
+				t.Fatalf("limited %v, dial %d: %d carriers", limited, i, got)
+			}
+		}
 	}
 }

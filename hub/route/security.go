@@ -22,7 +22,7 @@ import (
 // headers (or its TLS handshake, which shares ReadHeaderTimeout) is cut off
 // before authentication can run; an idle keep-alive connection is closed.
 // There is no ReadTimeout or WriteTimeout: the streams (/logs, /traffic,
-// /connections, /events) are long-lived by design.
+// /connections) are long-lived by design.
 const (
 	controllerReadHeaderTimeout = 10 * time.Second
 	controllerIdleTimeout       = 2 * time.Minute

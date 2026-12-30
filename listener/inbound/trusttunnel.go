@@ -35,7 +35,7 @@ type TrustTunnel struct {
 }
 
 func NewTrustTunnel(options *TrustTunnelOption) (*TrustTunnel, error) {
-	base, err := newStreamBase(&options.BaseOption)
+	base, err := NewBase(&options.BaseOption)
 	if err != nil {
 		return nil, err
 	}

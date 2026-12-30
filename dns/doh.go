@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/common/httputils"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
@@ -37,9 +38,9 @@ const (
 	// connections in HTTP transport.
 	transportDefaultIdleConnTimeout = 5 * time.Minute
 
-	dialTimeout        = 10 * time.Second
+	dialTimeout = 10 * time.Second
 
-	maxElapsedTime  = time.Second * 30
+	maxElapsedTime = time.Second * 30
 )
 
 var DefaultHTTPVersions = []C.HTTPVersion{C.HTTPVersion11, C.HTTPVersion2}
@@ -187,16 +188,7 @@ func (doh *dnsOverHTTPS) ResetConnection() {
 
 // closeClient cleans up resources used by client if necessary.
 func (doh *dnsOverHTTPS) closeClient(client *http.Client) (err error) {
-	client.CloseIdleConnections()
-
-	if tr, ok := client.Transport.(*http.Transport); ok { // HTTP/2 may leak due to keep-alive connections.
-		tr.CloseHttp2Connections()
-	}
-
-	if isHTTP3(client) { // HTTP/3 may leak due to keep-alive connections.
-		return client.Transport.(io.Closer).Close()
-	}
-
+	httputils.CloseTransport(client.Transport)
 	return nil
 }
 
@@ -367,10 +359,21 @@ func (doh *dnsOverHTTPS) checkRedirect(req *http.Request, via []*http.Request) e
 	if doh.url.Scheme == "https" && !strings.EqualFold(req.URL.Scheme, "https") {
 		return http.ErrUseLastResponse
 	}
-	if !strings.EqualFold(req.URL.Host, doh.url.Host) {
+	// doh.url always carries a port, a Location mostly does not.
+	if !strings.EqualFold(req.URL.Hostname(), doh.url.Hostname()) || portOf(req.URL) != portOf(doh.url) {
 		return http.ErrUseLastResponse
 	}
 	return nil
+}
+
+func portOf(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return "80"
+	}
+	return "443"
 }
 
 // createClient creates a new *http.Client instance.  The HTTP protocol version
@@ -543,8 +546,8 @@ func (doh *dnsOverHTTPS) createTransportH3(
 		Dial: func(
 			ctx context.Context,
 
-			// Ignore the address and always connect to the one that we got
-			// from the bootstrapper.
+		// Ignore the address and always connect to the one that we got
+		// from the bootstrapper.
 			_ string,
 			tlsCfg *tls.Config,
 			cfg *quic.Config,

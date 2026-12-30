@@ -14,11 +14,17 @@ import (
 	D "github.com/miekg/dns"
 )
 
+// udpResendInterval is how long a plain UDP query waits for its answer before
+// the same datagram goes out again (P57). Without it one lost packet
+// costs the whole DefaultDNSTimeout and ends in an error.
+const udpResendInterval = time.Second
+
 type client struct {
 	port   string
 	host   string
 	dialer *dnsDialer
 	schema string
+	stream streamPool // P71, for tcp
 }
 
 var _ dnsClient = (*client)(nil)
@@ -29,11 +35,10 @@ func (c *client) Address() string {
 }
 
 func (c *client) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
-	network := "udp"
 	if c.schema != "udp" {
-		network = "tcp"
+		return c.stream.exchange(ctx, m, true)
 	}
-
+	network := "udp"
 	addr := net.JoinHostPort(c.host, c.port)
 	conn, err := c.dialer.DialContext(ctx, network, addr)
 	if err != nil {
@@ -58,10 +63,12 @@ func (c *client) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) 
 			UDPSize: dClient.UDPSize,
 		}
 
+		stopResend := resendUDP(conn, m)
 		msg, _, err := dClient.ExchangeWithConn(m, dConn)
+		stopResend()
 
 		// Resolvers MUST resend queries over TCP if they receive a truncated UDP response (with TC=1 set)!
-		if msg != nil && msg.Truncated && network == "udp" {
+		if msg != nil && msg.Truncated {
 			network = "tcp"
 			log.Debugln("[DNS] Truncated reply from %s:%s for %s over UDP, retrying over TCP", c.host, c.port, m.Question[0].String())
 			var tcpConn net.Conn
@@ -86,7 +93,33 @@ func (c *client) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) 
 	}
 }
 
-func (c *client) ResetConnection() {}
+// resendUDP repeats the query on conn every udpResendInterval until the
+// returned function is called. The ID and the source port stay the same, so
+// whichever answer comes first matches.
+func resendUDP(conn net.Conn, m *D.Msg) (stop func()) {
+	query, err := m.Pack()
+	if err != nil {
+		return func() {} // ExchangeWithConn reports it
+	}
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(udpResendInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if _, err := conn.Write(query); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
+func (c *client) ResetConnection() { c.stream.reset() }
 
 func newClient(addr string, resolver resolver.Resolver, netType string, params map[string]string, proxyAdapter C.ProxyAdapter, proxyName string) *client {
 	host, port, _ := net.SplitHostPort(addr)
@@ -98,6 +131,10 @@ func newClient(addr string, resolver resolver.Resolver, netType string, params m
 	}
 	if strings.HasPrefix(netType, "tcp") {
 		c.schema = "tcp"
+		c.stream.max = streamMaxTCP
+		c.stream.dial = func(ctx context.Context) (net.Conn, error) {
+			return c.dialer.DialContext(ctx, "tcp", net.JoinHostPort(c.host, c.port))
+		}
 	}
 	return c
 }

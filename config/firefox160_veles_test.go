@@ -2,8 +2,7 @@ package config
 
 // Veles P38 at the profile level: client-fingerprint firefox160 (any case,
 // and the Xray names) reaches the wire for plain TLS and WebSocket over TLS,
-// and a REALITY node takes firefox160 as client-fingerprint and as
-// mlkem-client-fingerprint.
+// and a REALITY node takes firefox160 as client-fingerprint.
 
 import (
 	"context"
@@ -141,7 +140,7 @@ proxies:
     client-fingerprint: firefox160
     reality-opts:
       public-key: %s
-      mlkem-client-fingerprint: firefox160
+      support-x25519mlkem768: true
 rules:
   - MATCH,r
 `, base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes()))))

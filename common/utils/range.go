@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -77,6 +78,11 @@ func newIntRange[T constraints.Integer](s string, parseFn func(string) (T, error
 		return NewRange(start, start), nil
 	case 2: // Single port
 		end, err := parseFn(strings.Trim(status[1], "[ ]"))
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(strings.Trim(status[1], "[ ]"), "-") {
+			// P65: "20000-65536" means "up to the last one". Rejecting
+			// it would drop the whole profile or provider for one typo.
+			end, err = maxInteger[T](), nil
+		}
 		if err != nil {
 			return Range[T]{}, fmt.Errorf("invalid range: %s", s)
 		}
@@ -88,6 +94,10 @@ func newIntRange[T constraints.Integer](s string, parseFn func(string) (T, error
 
 func parseUnsigned[T constraints.Unsigned](s string) (T, error) {
 	if val, err := strconv.ParseUint(s, 10, 64); err == nil {
+		// reject values that don't fit in T instead of silently truncating them
+		if uint64(T(val)) != val {
+			return 0, &strconv.NumError{Func: "ParseUint", Num: s, Err: strconv.ErrRange}
+		}
 		return T(val), nil
 	} else {
 		return 0, err
@@ -96,8 +106,24 @@ func parseUnsigned[T constraints.Unsigned](s string) (T, error) {
 
 func parseSigned[T constraints.Signed](s string) (T, error) {
 	if val, err := strconv.ParseInt(s, 10, 64); err == nil {
+		// reject values that don't fit in T instead of silently truncating them
+		if int64(T(val)) != val {
+			return 0, &strconv.NumError{Func: "ParseInt", Num: s, Err: strconv.ErrRange}
+		}
 		return T(val), nil
 	} else {
 		return 0, err
 	}
+}
+
+func maxInteger[T constraints.Integer]() T {
+	var zero T
+	if ones := ^zero; ones > zero { // unsigned
+		return ones
+	}
+	max := T(1)
+	for next := max*2 + 1; next > max; next = max*2 + 1 {
+		max = next
+	}
+	return max
 }

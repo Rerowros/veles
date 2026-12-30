@@ -21,6 +21,7 @@ import (
 )
 
 type Listener struct {
+	closed    bool
 	config    LC.Hysteria2RealmServer
 	listeners []net.Listener
 	server    *server
@@ -55,7 +56,7 @@ func New(config LC.Hysteria2RealmServer, lc C.InboundListenConfig, tunnel C.Tunn
 		realmIDPattern: pat,
 	})
 
-	tlsConfig := &tls.Config{Time: ntp.Now, MinVersion: tls.VersionTLS12}
+	tlsConfig := &tls.Config{Time: ntp.Now}
 	if config.Certificate != "" && config.PrivateKey != "" {
 		certLoader, err := ca.NewTLSKeyPairLoader(config.Certificate, config.PrivateKey)
 		if err != nil {
@@ -116,6 +117,7 @@ func New(config LC.Hysteria2RealmServer, lc C.InboundListenConfig, tunnel C.Tunn
 }
 
 func (l *Listener) Close() error {
+	l.closed = true
 	var retErr error
 	for _, lis := range l.listeners {
 		err := lis.Close()

@@ -23,9 +23,11 @@ func TestVelesFingerprintVersions(t *testing.T) {
 	// (Firefox 120 / Safari 16) in a consumer module.
 	for name, want := range map[string]string{
 		"chrome":  "155", // P20
-		"firefox": "148",
-		"safari":  "26.3",
-		"edge":    "85",
+		"firefox": "160", // P78
+		// the version utls itself has: this one catches the MVS downgrade
+		"firefox148": "148",
+		"safari":     "26.3",
+		"edge":       "85",
 	} {
 		id, ok := GetFingerprint(name)
 		if !ok {
@@ -59,39 +61,6 @@ func TestVelesRealityClientVersionOverride(t *testing.T) {
 	plain := decryptRealitySessionID(t, hello, privateKey)
 	if got, want := [3]byte(plain[:3]), [3]byte{1, 8, 2}; got != want {
 		t.Fatalf("REALITY client version = %v, want %v", got, want)
-	}
-}
-
-// The configured mlkem-client-fingerprint must reach the wire: the captured
-// ClientHello has the shape of Firefox, not of the configured chrome, exactly
-// when the handshake offers X25519MLKEM768.
-func TestVelesRealityMLKEMFingerprintReachesClientHello(t *testing.T) {
-	firefox, _ := GetFingerprint("firefox")
-	hello, _ := captureRealityClientHelloWithConfig(t, utls.HelloChrome_Auto, RealityConfig{
-		SupportX25519MLKEM768: true,
-		MLKEMFingerprint:      &firefox,
-	})
-	assertClientHelloShape(t, buildClientHello(t, utls.HelloFirefox_Auto), hello)
-	if !slices.Contains(keyShareGroups(hello), utls.X25519MLKEM768) {
-		t.Fatalf("Firefox ClientHello has no X25519MLKEM768: %v", keyShareGroups(hello))
-	}
-}
-
-func TestVelesRealityMLKEMFingerprintSelection(t *testing.T) {
-	chrome, _ := GetFingerprint("chrome")
-	firefox, _ := GetFingerprint("firefox")
-
-	config := &RealityConfig{MLKEMFingerprint: &firefox}
-	if got := realityFingerprint(true, chrome, config); got.Client != firefox.Client || got.Version != firefox.Version {
-		t.Fatalf("ML-KEM handshake used %s %s, want firefox", got.Client, got.Version)
-	}
-	if got := realityFingerprint(false, chrome, config); got.Client != chrome.Client || got.Version != chrome.Version {
-		t.Fatalf("classic handshake used %s %s, want the configured chrome", got.Client, got.Version)
-	}
-
-	config = &RealityConfig{}
-	if got := realityFingerprint(true, chrome, config); got.Client != chrome.Client || got.Version != chrome.Version {
-		t.Fatalf("without mlkem-client-fingerprint ML-KEM handshake used %s %s, want chrome", got.Client, got.Version)
 	}
 }
 

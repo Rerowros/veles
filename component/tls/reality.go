@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/component/dialreport"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp"
 
@@ -73,26 +74,17 @@ type RealityConfig struct {
 
 	SupportX25519MLKEM768 bool
 
-	// MLKEMFingerprint replaces the configured client fingerprint for a
-	// handshake that offers X25519MLKEM768 (P7). Some networks treat
-	// ClientHello fingerprints differently, and only chrome, firefox and
-	// safari fingerprints carry the ML-KEM key share. A node that requires
-	// ML-KEM can therefore keep client-fingerprint: chrome and set
-	// mlkem-client-fingerprint: firefox where needed, while other
-	// handshakes stay unchanged.
-	// Nil keeps the configured fingerprint.
-	MLKEMFingerprint *UClientHelloID
-
 	// ClientVersion is reported in the session ID; zero value means DefaultRealityClientVersion.
 	ClientVersion RealityClientVersion
 }
 
-// realityFingerprint picks the ClientHello to send. With X25519MLKEM768 in the
-// handshake an explicit mlkem-client-fingerprint wins; otherwise the configured
-// fingerprint is used.
-func realityFingerprint(useMLKEM bool, fingerprint UClientHelloID, config *RealityConfig) UClientHelloID {
-	if useMLKEM && config.MLKEMFingerprint != nil {
-		return *config.MLKEMFingerprint
+// realityFingerprint picks the ClientHello to send.
+func realityFingerprint(useMLKEM bool, fingerprint UClientHelloID) UClientHelloID {
+	// P78: Firefox 156/160 never sends a hello without X25519MLKEM768, and the
+	// stripped one is less tested. The stripped Firefox 148 is
+	// what those servers got before and it passes there, so keep it.
+	if !useMLKEM && (fingerprint == HelloFirefox156 || fingerprint == HelloFirefox160) {
+		return utls.HelloFirefox_148
 	}
 	return fingerprint
 }
@@ -276,7 +268,7 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 	// substitutes chrome for a fingerprint without the hybrid key share and
 	// retries, and applying the configured ML-KEM fingerprint on every
 	// iteration would undo that and loop forever.
-	fingerprint = realityFingerprint(useMLKEM, fingerprint, realityConfig)
+	fingerprint = realityFingerprint(useMLKEM, fingerprint)
 	for retry := 0; ; retry++ {
 		verifier := &realityVerifier{
 			serverName: serverName,
@@ -287,10 +279,11 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 			InsecureSkipVerify:     true,
 			SessionTicketsDisabled: true,
 			VerifyConnection:       verifier.VerifyConnection,
+			KeyLogWriter:           dialreport.HandshakeLog(ctx), // P91
 		}
 
 		uConn := UClient(conn, uConfig, fingerprint)
-		verifier.UConn = uConn
+		verifier.UConn = uConn.UConn
 		err := uConn.BuildHandshakeState()
 		if err != nil {
 			return nil, err
@@ -302,7 +295,7 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 		// configured fingerprint, as before. The whole ID is compared: chrome120
 		// has the same Client name as chrome. HelloChromeAuto carries the share,
 		// and after the swap fingerprint == HelloChromeAuto, so this runs once.
-		if useMLKEM && adaptive && !realityHasMLKEMShare(uConn) && fingerprint != HelloChromeAuto {
+		if useMLKEM && adaptive && !realityHasMLKEMShare(uConn.UConn) && fingerprint != HelloChromeAuto {
 			log.Debugln("REALITY %v: %s %s fingerprint has no X25519MLKEM768 key share, using chrome", conn.RemoteAddr(), fingerprint.Client, fingerprint.Version)
 			fingerprint = HelloChromeAuto
 			continue
@@ -383,6 +376,7 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 			return nil, errors.New("REALITY authentication failed")
 		}
 
+		ReleaseHandshakeState(uConn)
 		return uConn, nil
 	}
 }

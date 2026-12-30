@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/log"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/randv2"
@@ -57,6 +58,10 @@ type Config struct {
 	ScMinPostsIntervalMs string
 	ReuseConfig          *ReuseConfig
 	DownloadConfig       *Config
+
+	// UserAgent is the special User-Agent of TryDefaultHeadersWith for requests whose
+	// Headers have none, empty is Chrome (P89).
+	UserAgent string
 }
 
 type ReuseConfig struct {
@@ -110,6 +115,7 @@ func (c *Config) GetRequestHeader() http.Header {
 	for k, v := range c.Headers {
 		h.Set(k, v)
 	}
+	c.defaultUserAgent(h)
 	TryDefaultHeadersWith(h, "fetch")
 	return h
 }
@@ -217,8 +223,14 @@ func (c *Config) GetNormalizedScMaxEachPostBytes() (Range, error) {
 	if err != nil {
 		return Range{}, fmt.Errorf("invalid sc-max-each-post-bytes: %w", err)
 	}
-	if r.Min <= 0 || r.Max == 0 {
+	if r.Max == 0 {
 		return Range{}, fmt.Errorf("invalid sc-max-each-post-bytes: must be greater than zero")
+	}
+	if r.Min <= 0 {
+		// A zero-byte post budget is never valid, but rejecting it would drop the
+		// whole profile/provider; servers only use Max anyway.
+		log.Warnln("[XHTTP] sc-max-each-post-bytes %q: minimum raised to 1", c.ScMaxEachPostBytes)
+		r.Min = 1
 	}
 	return r, nil
 }

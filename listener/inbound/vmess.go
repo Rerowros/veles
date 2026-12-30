@@ -47,7 +47,7 @@ type Vmess struct {
 }
 
 func NewVmess(options *VmessOption) (*Vmess, error) {
-	base, err := newStreamBase(&options.BaseOption)
+	base, err := NewBase(&options.BaseOption)
 	if err != nil {
 		return nil, err
 	}

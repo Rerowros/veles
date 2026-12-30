@@ -21,6 +21,7 @@ import (
 )
 
 type Listener struct {
+	closed       bool
 	config       LC.TrustTunnelServer
 	listeners    []net.Listener
 	udpListeners []net.PacketConn
@@ -36,7 +37,7 @@ func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 		}
 	}
 
-	tlsConfig := &tls.Config{Time: ntp.Now, MinVersion: tls.VersionTLS12}
+	tlsConfig := &tls.Config{Time: ntp.Now}
 	if config.Certificate != "" && config.PrivateKey != "" {
 		certLoader, err := ca.NewTLSKeyPairLoader(config.Certificate, config.PrivateKey)
 		if err != nil {
@@ -150,6 +151,7 @@ func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 }
 
 func (l *Listener) Close() error {
+	l.closed = true
 	var retErr error
 	for _, lis := range l.services {
 		err := lis.Close()

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
-	"github.com/metacubex/mihomo/component/eventbus"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/stretchr/testify/require"
@@ -24,9 +23,6 @@ func TestVelesFailedConnectionsRingBufferAndEventBus(t *testing.T) {
 		failedTotal:   atomic.NewInt64(0),
 		failedLimit:   3,
 	}
-
-	sub := eventbus.Subscribe(mustDialErrorMask(t), 8)
-	defer sub.Close()
 
 	for i := 0; i < 5; i++ {
 		md := &C.Metadata{
@@ -69,31 +65,10 @@ func TestVelesFailedConnectionsRingBufferAndEventBus(t *testing.T) {
 	require.Equal(t, uint16(50003), limited[0].Metadata.SrcPort)
 	require.Equal(t, uint16(50004), limited[1].Metadata.SrcPort)
 
-	// EventBus received dial.error events without user secrets.
-	select {
-	case ev := <-sub.C():
-		require.Equal(t, eventbus.TypeDialError, ev.Type)
-		de, ok := ev.Data.(eventbus.DialError)
-		require.True(t, ok)
-		require.Equal(t, "tcp", de.Network)
-		require.Equal(t, "api.example.com:443", de.Destination)
-		require.Equal(t, []string{"exit-node", "AUTO"}, de.Chains)
-		require.Equal(t, "i/o timeout", de.Error)
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected dial.error event on eventbus")
-	}
-
 	mgr.ClearFailed()
 	require.Empty(t, mgr.FailedConnections(0))
 	require.Equal(t, int64(5), mgr.FailedTotal(), "ClearFailed keeps cumulative counter")
 
 	mgr.ResetStatistic()
 	require.Equal(t, int64(0), mgr.FailedTotal())
-}
-
-func mustDialErrorMask(t *testing.T) eventbus.Mask {
-	t.Helper()
-	m, err := eventbus.ParseTypes(eventbus.TypeDialError)
-	require.NoError(t, err)
-	return m
 }

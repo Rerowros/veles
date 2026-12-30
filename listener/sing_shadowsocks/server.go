@@ -7,7 +7,6 @@ import (
 	"net"
 	"os"
 	"strings"
-	"sync/atomic"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/common/sockopt"
@@ -35,7 +34,7 @@ import (
 )
 
 type Listener struct {
-	closed       atomic.Bool
+	closed       bool
 	config       LC.ShadowsocksServer
 	listeners    []net.Listener
 	udpListeners []net.PacketConn
@@ -81,13 +80,13 @@ func New(config LC.ShadowsocksServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 
 	switch {
 	case len(config.Users) > 0:
-		sl.service, err = newMultiService(config, udpTimeout, handshakeDone{h})
+		sl.service, err = newMultiService(config, udpTimeout, h)
 	case config.Cipher == shadowsocks.MethodNone:
-		sl.service = shadowsocks.NewNoneService(udpTimeout, handshakeDone{h})
+		sl.service = shadowsocks.NewNoneService(udpTimeout, h)
 	case common.Contains(shadowaead.List, config.Cipher):
-		sl.service, err = shadowaead.NewService(config.Cipher, nil, config.Password, udpTimeout, handshakeDone{h})
+		sl.service, err = shadowaead.NewService(config.Cipher, nil, config.Password, udpTimeout, h)
 	case common.Contains(shadowaead_2022.List, config.Cipher):
-		sl.service, err = shadowaead_2022.NewServiceWithPassword(config.Cipher, config.Password, udpTimeout, handshakeDone{h}, ntp.Now)
+		sl.service, err = shadowaead_2022.NewServiceWithPassword(config.Cipher, config.Password, udpTimeout, h, ntp.Now)
 	default:
 		err = fmt.Errorf("shadowsocks: unsupported method: %s", config.Cipher)
 		return embedSS.New(config, lc, tunnel, additions...)
@@ -197,7 +196,7 @@ func New(config LC.ShadowsocksServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 					}
 					if err != nil {
 						buff.Release()
-						if sl.closed.Load() {
+						if sl.closed {
 							break
 						}
 						continue
@@ -230,7 +229,7 @@ func New(config LC.ShadowsocksServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 			for {
 				c, err := l.Accept()
 				if err != nil {
-					if sl.closed.Load() {
+					if sl.closed {
 						break
 					}
 					continue
@@ -287,7 +286,7 @@ func newMultiService(config LC.ShadowsocksServer, udpTimeout int64, handler shad
 }
 
 func (l *Listener) Close() error {
-	l.closed.Store(true)
+	l.closed = true
 	var retErr error
 	for _, lis := range l.listeners {
 		err := lis.Close()
@@ -323,13 +322,10 @@ func (l *Listener) HandleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbou
 	if jlsUser, jlsLoaded := jls.UserFromConn(conn); jlsLoaded {
 		user, loaded = jlsUser, true
 	}
-	// The service reads the salt, authenticates and reads the target before
-	// it hands the conn to the handler; until then the client is cut at the
-	// handshake deadline. handshakeDone lifts it.
-	ctx := withHandshakeConn(sing.WithAdditions(context.TODO(), additions...), conn)
 	if l.simpleObfs != nil {
 		conn = l.simpleObfs(conn)
 	}
+	ctx := sing.WithAdditions(context.TODO(), additions...)
 	if loaded {
 		ctx = auth.ContextWithUser(ctx, user)
 	}

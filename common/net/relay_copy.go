@@ -12,8 +12,7 @@ import (
 )
 
 // The small-buffer copy is ported from getmikan/Citrus
-// common/net/relay_copy.go (GPL-3.0), without its read-ahead batching:
-// batching is a separate throughput patch.
+// common/net/relay_copy.go (GPL-3.0), without its read-ahead batching.
 
 // smallReadSize is the buffer, headroom included, that the relay reads into
 // while a connection looks idle: a connection that waits for its peer holds
@@ -36,6 +35,11 @@ const shortReadsToShrink = 2
 // half of it). A socket read waiter takes a buffer only once data is there, so
 // an idle connection holds none.
 const largeReadSize = 65535
+
+// WatchingReader is a source that has to see the first bytes itself and gives
+// way to its upstream later. Unlike ReaderPossiblyReplaceable there is no limit
+// on the number of reads: the source knows when it has seen enough (P68).
+type WatchingReader interface{ ReaderWatching() bool }
 
 // copyConn is bufio.Copy with another fallback for sources that cannot wait
 // for data without a buffer. bufio.Copy ends in bufio.CopyExtendedWithPool for
@@ -77,11 +81,15 @@ func copyConn(destination io.Writer, source io.Reader) (n int64, err error) {
 		}
 		replaceableReader, isReaderPossiblyReplaceable := source.(network.ReaderPossiblyReplaceable)
 		replaceableWriter, isWriterPossiblyReplaceable := destination.(network.WriterPossiblyReplaceable)
+		watching, isWatching := source.(WatchingReader)
+		isWatching = isWatching && watching.ReaderWatching()
 		// Same condition (and operator precedence) as bufio.Copy.
-		if possibly != 0 &&
+		if isWatching || possibly != 0 &&
 			(isReaderPossiblyReplaceable && replaceableReader.ReaderPossiblyReplaceable()) ||
 			(isWriterPossiblyReplaceable && replaceableWriter.WriterPossiblyReplaceable()) {
-			possibly--
+			if !isWatching {
+				possibly--
+			}
 			_n, err = copyOnce(destination, source, readCounters, writeCounters, &sizing)
 			n += _n
 			if err != nil {
@@ -128,7 +136,6 @@ func copyExtended(originSource io.Reader, destination network.ExtendedWriter, so
 // for the rest of the copy.
 func copyWait(originSource io.Reader, destination network.ExtendedWriter, source network.ReadWaiter, options network.ReadWaitOptions, fromSocket bool, readCounters []network.CountFunc, writeCounters []network.CountFunc) (n int64, err error) {
 	var notFirstTime bool
-	var yield relayYield
 	grow := fromSocket && options.MTU == 0 && !common.LowMemory
 	fullRead := buf.BufferSize - options.FrontHeadroom - options.RearHeadroom
 	for {
@@ -152,7 +159,6 @@ func copyWait(originSource io.Reader, destination network.ExtendedWriter, source
 		n += int64(dataLen)
 		countAll(readCounters, writeCounters, dataLen)
 		notFirstTime = true
-		yield.add(dataLen)
 		if grow && dataLen >= fullRead {
 			grow = false
 			options.MTU = largeReadSize - options.FrontHeadroom - options.RearHeadroom
@@ -169,17 +175,7 @@ func copyAdaptive(originSource io.Reader, destination network.ExtendedWriter, so
 		return bufio.CopyExtendedWithPool(originSource, destination, source, readCounters, writeCounters)
 	}
 	var notFirstTime bool
-	var yield relayYield
-	writer := batchWriter(destination)
 	for {
-		if writer != nil && sizing.full {
-			// A transfer is running: read ahead and write in batches.
-			batched, handedBack, batchErr := copyBatched(destination, writer, source, options, readCounters, writeCounters, sizing, small)
-			n += batched
-			if !handedBack {
-				return n, batchErr
-			}
-		}
 		buffer := sizing.newBuffer(options, small)
 		err = source.ReadBuffer(buffer)
 		if err != nil {
@@ -203,7 +199,6 @@ func copyAdaptive(originSource io.Reader, destination network.ExtendedWriter, so
 		countAll(readCounters, writeCounters, dataLen)
 		notFirstTime = true
 		sizing.update(dataLen, small)
-		yield.add(dataLen)
 	}
 }
 

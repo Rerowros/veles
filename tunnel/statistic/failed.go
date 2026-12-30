@@ -4,7 +4,6 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
-	"github.com/metacubex/mihomo/component/eventbus"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/gofrs/uuid/v5"
@@ -35,14 +34,13 @@ type FailedSnapshot struct {
 }
 
 // SanitizeFailedMetadata clones metadata and strips inbound user identity so
-// failed-connection records never expose per-user credentials or session IDs.
+// failed-connection records never expose per-user credentials.
 func SanitizeFailedMetadata(metadata *C.Metadata) *C.Metadata {
 	if metadata == nil {
 		return nil
 	}
 	cloned := metadata.Clone()
 	cloned.InUser = ""
-	cloned.InSession = nil
 	return cloned
 }
 
@@ -112,35 +110,6 @@ func (m *Manager) RecordFailed(fc *FailedConnection) {
 		m.failedHead = (m.failedHead + 1) % limit
 	}
 	m.failedMu.Unlock()
-
-	if eventbus.Enabled(eventbus.TypeDialError) {
-		var netName, src, dst, host, proc string
-		if md := fc.Metadata; md != nil {
-			netName = md.NetWork.String()
-			src = md.SourceAddress()
-			dst = md.RemoteAddress()
-			host = md.Host
-			if host == "" {
-				host = md.SniffHost
-			}
-			proc = md.Process
-		}
-		chains := make([]string, len(fc.Chain))
-		copy(chains, fc.Chain)
-		eventbus.Publish(eventbus.TypeDialError, eventbus.DialError{
-			ID:          fc.UUID.String(),
-			Network:     netName,
-			Source:      src,
-			Destination: dst,
-			Host:        host,
-			Process:     proc,
-			Chains:      chains,
-			Rule:        fc.Rule,
-			RulePayload: fc.RulePayload,
-			Error:       fc.Error,
-			DurationMs:  fc.DurationMs,
-		})
-	}
 }
 
 // FailedConnections returns recorded failed connections ordered oldest to newest.

@@ -112,7 +112,7 @@ func buildClientHello(t *testing.T, fingerprint utls.ClientHelloID) *utls.PubCli
 	client, server := net.Pipe()
 	defer client.Close()
 	defer server.Close()
-	uConn := utls.UClient(client, &utls.Config{
+	uConn := UClient(client, &utls.Config{
 		ServerName:             "example.com",
 		InsecureSkipVerify:     true,
 		SessionTicketsDisabled: true,

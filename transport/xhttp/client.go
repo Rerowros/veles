@@ -15,6 +15,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/common/httputils"
+	"github.com/metacubex/mihomo/component/dialreport"
 	"github.com/metacubex/mihomo/constant/features"
 
 	"github.com/metacubex/http"
@@ -33,6 +34,9 @@ const QuicgoH3KeepAlivePeriod = 10 * time.Second
 
 // ChromeH2KeepAlivePeriod consistent with chrome
 const ChromeH2KeepAlivePeriod = 45 * time.Second
+
+// FirefoxH2KeepAlivePeriod is network.http.http2.ping-threshold of Firefox
+const FirefoxH2KeepAlivePeriod = 58 * time.Second
 
 type DialRawFunc func(ctx context.Context) (net.Conn, error)
 type WrapTLSFunc func(ctx context.Context, conn net.Conn, isH2 bool) (net.Conn, error)
@@ -73,6 +77,28 @@ const packetUpRequestTimeout = 120 * time.Second
 // buffer of the server.
 const packetUpMaxUnacked = 24
 
+// packetUpMaxWritingBytes bounds the upload bodies of one session that are being
+// written at the same time (P52). HTTP/2 and HTTP/3 split the link
+// between them, and the server passes a segment on only when its body is
+// complete: 8 bodies of 1 MB on a 3 Mbit/s uplink deliver nothing for 21 s.
+// Bodies of 64 KiB and less keep all PacketUpMaxInFlight slots, a body of more
+// than 256 KiB is written alone, as Xray does.
+const packetUpMaxWritingBytes = 512 << 10
+
+func capPacketUpBodiesInFlight(postBytes, maxInFlight int) int {
+	if postBytes <= 0 {
+		return maxInFlight
+	}
+	n := packetUpMaxWritingBytes / postBytes
+	if n < 1 {
+		n = 1
+	}
+	if maxInFlight > n {
+		return n
+	}
+	return maxInFlight
+}
+
 // packetUpMaxInFlight is used by new packet-up sessions.
 var packetUpMaxInFlight atomic.Int32
 
@@ -100,6 +126,8 @@ type PacketUpWriter struct {
 	seq                  uint64
 	lastSend             time.Time
 	buf                  []byte
+	bufRef               *[]byte // pooled backing array of buf
+	poolBody             bool    // buf comes from the pool (not HTTP/1.1)
 	timer                *time.Timer
 	flushErr             error
 
@@ -136,6 +164,7 @@ func newPacketUpWriterWithWindow(parent context.Context, cfg *Config, scMaxEachP
 		scMinPostsIntervalMs: scMinPostsIntervalMs,
 		sessionID:            sessionID,
 		transport:            transport,
+		poolBody:             packetUpPoolBody(transport),
 		inFlight:             make(chan struct{}, maxInFlight),
 		unacked:              make([]chan struct{}, maxUnacked),
 	}
@@ -175,7 +204,7 @@ func (c *PacketUpWriter) Write(b []byte) (int, error) {
 			}
 		}
 
-		c.buf = append(c.buf, data.Next(c.scMaxEachPostBytes-len(c.buf))...) // let buffer fill up to scMaxEachPostBytes
+		c.appendBuf(data.Next(c.scMaxEachPostBytes - len(c.buf))) // let buffer fill up to scMaxEachPostBytes
 
 		if sendNow {
 			c.flushLocked()
@@ -198,7 +227,23 @@ func (c *PacketUpWriter) Write(b []byte) (int, error) {
 func (c *PacketUpWriter) flush() {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	c.flushTimerLocked()
+}
 
+// flushAndClose sends the buffered data and refuses later writes. Without the
+// refusal a Write that runs while Close waits for the uploads starts a new one,
+// and sync.WaitGroup panics (Add concurrent with Wait), which kills the core.
+func (c *PacketUpWriter) flushAndClose() {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.flushTimerLocked()
+	if c.flushErr == nil {
+		c.flushErr = net.ErrClosed
+	}
+}
+
+
+func (c *PacketUpWriter) flushTimerLocked() {
 	defer c.writeCond.Broadcast() // wake up the waited Write() call
 
 	if c.timer != nil {
@@ -218,10 +263,10 @@ func (c *PacketUpWriter) flushLocked() {
 	if len(c.buf) == 0 {
 		return
 	}
-	data := c.buf
-	c.buf = nil // the upload goroutine owns data now
+	data, ref := c.buf, c.bufRef
+	c.buf, c.bufRef = nil, nil // send owns data now
 	c.lastSend = time.Now()
-	if err := c.send(data); err != nil {
+	if err := c.send(data, ref); err != nil {
 		c.flushErr = err
 		return
 	}
@@ -232,7 +277,8 @@ func (c *PacketUpWriter) flushLocked() {
 // (WroteRequest) and while all slots of the seq window are waiting for a
 // response, which blocks Write. The window bounds the reassembly buffer of the
 // server; the write slots bound the memory held before the wire.
-func (c *PacketUpWriter) send(b []byte) error {
+// send owns b and its pooled buffer ref.
+func (c *PacketUpWriter) send(b []byte, ref *[]byte) error {
 	seq := c.seq
 	c.seq++
 
@@ -242,6 +288,7 @@ func (c *PacketUpWriter) send(b []byte) error {
 	select {
 	case slot <- struct{}{}:
 	case <-c.ctx.Done():
+		putPacketUpBuf(ref)
 		return context.Cause(c.ctx)
 	}
 
@@ -249,6 +296,7 @@ func (c *PacketUpWriter) send(b []byte) error {
 	case c.inFlight <- struct{}{}:
 	case <-c.ctx.Done():
 		<-slot
+		putPacketUpBuf(ref)
 		return context.Cause(c.ctx)
 	}
 
@@ -256,7 +304,16 @@ func (c *PacketUpWriter) send(b []byte) error {
 	if err != nil {
 		<-c.inFlight
 		<-slot
+		putPacketUpBuf(ref) // the request is dropped unsent
 		return err
+	}
+	if req.Body == nil {
+		// header or cookie placement: the data is already encoded
+		putPacketUpBuf(ref)
+	} else if ref != nil {
+		// The transport reads the body after send returns, possibly in
+		// another goroutine: the body gives the buffer back on Close.
+		req.Body = newPacketUpBody(b, ref)
 	}
 
 	// The write slot is freed once the request has left for the wire, not when
@@ -328,7 +385,7 @@ func (c *PacketUpWriter) Close() error {
 	ch := make(chan struct{})
 	go func() { // flush in the background
 		defer close(ch)
-		c.flush()
+		c.flushAndClose()
 		c.uploads.Wait() // let the requests in flight deliver the tail of the stream
 	}()
 	select {
@@ -344,7 +401,7 @@ func (c *PacketUpWriter) Close() error {
 	return nil
 }
 
-func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration) http.RoundTripper {
+func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration, h2MaxReceiveBufferPerStream int, looks ...Look) http.RoundTripper {
 	if len(alpn) == 1 && alpn[0] == "h3" { // `alpn: [h3]` means using h3 mode
 		if keepAlivePeriod == 0 {
 			keepAlivePeriod = QuicgoH3KeepAlivePeriod
@@ -392,8 +449,9 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 			ForceAttemptHTTP2:   false, // only http/1.1
 		}
 	}
+	look := firstLook(looks) // P89
 	if keepAlivePeriod == 0 {
-		keepAlivePeriod = ChromeH2KeepAlivePeriod
+		keepAlivePeriod = look.keepAlivePeriod()
 	}
 	if keepAlivePeriod < 0 {
 		keepAlivePeriod = 0
@@ -405,6 +463,12 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 	// see: https://github.com/golang/go/issues/79293#issuecomment-4426393534
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
+	window := h2StreamWindow(features.WithLowMemory, h2MaxReceiveBufferPerStream)
+	tuned := h2MaxReceiveBufferPerStream == 0 // P69
+	plan, announced := look.plan(defaultH2WindowPlan)
+	if tuned {
+		window = int(plan.max)
+	}
 	return &http.Transport{
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			raw, err := dialRaw(ctx)
@@ -416,14 +480,22 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 				_ = raw.Close()
 				return nil, err
 			}
-			return wrapped, nil
+			conn := newReleasedConn(wrapped)
+			if tuned {
+				return &h2Conn{releasedConn: conn, tuner: newBrowserH2Tuner(plan, announced)}, nil
+			}
+			return conn, nil
 		},
 		IdleConnTimeout: ConnIdleTimeout,
 		// P25: strictly 1 physical TCP/TLS conn per H2 slot during cold-start bursts
 		MaxConnsPerHost: 1,
 		Protocols:       protocols,
 		HTTP2: &http.HTTP2Config{
-			SendPingTimeout: keepAlivePeriod,
+			MaxReceiveBufferPerStream: window,
+			SendPingTimeout:           keepAlivePeriod,
+			Browser:                   look.Browser,
+			MaxDataFrame:              look.maxDataFrame(),
+			StreamWindowAnnounced:     tuned,
 		},
 	}
 }
@@ -490,6 +562,11 @@ func NewClient(cfg *Config, makeTransport TransportMaker, makeDownloadTransport 
 			}
 			client.makeDownloadTransport = client.downloadManager.GetTransport
 		}
+	} else {
+		client.uploadManager, client.makeTransport = defaultReuse(makeTransport)
+		if makeDownloadTransport != nil {
+			client.downloadManager, client.makeDownloadTransport = defaultReuse(makeDownloadTransport)
+		}
 	}
 	return client, nil
 }
@@ -530,17 +607,26 @@ type onlyRoundTripper struct {
 	http.RoundTripper
 }
 
-func (c *Client) getTransport() (uploadTransport http.RoundTripper, downloadTransport http.RoundTripper, err error) {
-	uploadTransport = c.makeTransport()
+func (c *Client) getTransport(ctx context.Context) (uploadTransport http.RoundTripper, downloadTransport http.RoundTripper, err error) {
+	fresh := dialreport.WantsFresh(ctx) // P73
+	if fresh && c.uploadManager != nil {
+		uploadTransport = c.uploadManager.freshTransport()
+	} else {
+		uploadTransport = c.makeTransport()
+	}
 	downloadTransport = onlyRoundTripper{uploadTransport}
 	if c.makeDownloadTransport != nil {
-		downloadTransport = c.makeDownloadTransport()
+		if fresh && c.downloadManager != nil {
+			downloadTransport = c.downloadManager.freshTransport()
+		} else {
+			downloadTransport = c.makeDownloadTransport()
+		}
 	}
 	return
 }
 
 func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
-	transport, _, err := c.getTransport()
+	transport, _, err := c.getTransport(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -550,7 +636,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 		Host:   c.cfg.Host,
 		Path:   c.cfg.NormalizedPath(),
 	}
-	pr, pw := io.Pipe()
+	pr, pw := httputils.NewUploadPipe()
 
 	conn := &Conn{writer: pw}
 
@@ -560,20 +646,23 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 	// server sends body data, but the server waits for our request body,
 	// which can't be sent because we haven't returned the conn yet.
 	gotConn := make(chan bool, 1)
+	report := dialreport.From(ctx) // P73
 
-	reqCtx, reqCancel := context.WithCancel(c.ctx) // reqCtx must alive during conn not closed
+	reqCtx, reqCancel := context.WithCancel(dialreport.KeepBudget(c.ctx, ctx)) // reqCtx must alive during conn not closed
 	stop := contextutils.AfterFunc(ctx, reqCancel) // temporarily connect ctx with reqCtx when dialing
 	defer stop()                                   // disconnect ctx with reqCtx after dialing
 
-	addrCtx := httputils.NewAddrContext(&conn.NetAddr, reqCtx)
-	streamCtx := httptrace.WithClientTrace(addrCtx, &httptrace.ClientTrace{
+	streamCtx := httputils.NewAddrContext(&conn.NetAddr, httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
+			if info.Reused {
+				report.Reused()
+			}
 			select {
 			case gotConn <- true:
 			default: // GotConn maybe called multiple times, ignore the second and later calls
 			}
 		},
-	})
+	}))
 
 	req, err := http.NewRequestWithContext(streamCtx, c.cfg.GetNormalizedUplinkHTTPMethod(), requestURL.String(), pr)
 	if err != nil {
@@ -598,15 +687,20 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 	go func() {
 		resp, err := transport.RoundTrip(req)
 		if err != nil {
+			report.Done(false)
 			wrc.CloseWithError(err)
 			close(gotConn)
 			return
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			_ = resp.Body.Close()
-			wrc.CloseWithError(fmt.Errorf("xhttp stream-one bad status: %s", resp.Status))
+			report.Done(false)
+			err = fmt.Errorf("xhttp stream-one bad status: %s", resp.Status)
+			_ = pr.CloseWithError(err)
+			wrc.CloseWithError(err)
 			return
 		}
+		report.Done(true)
 		wrc.Set(resp.Body)
 	}()
 
@@ -622,8 +716,9 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 	}
 
 	conn.reader = wrc
+	conn.onBusyClose = func() { abandonBusy(transport) }
 	conn.onClose = func() {
-		_ = pr.Close()
+		report.Done(false)
 		httputils.CloseTransport(transport)
 		reqCancel()
 	}
@@ -632,7 +727,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
-	uploadTransport, downloadTransport, err := c.getTransport()
+	uploadTransport, downloadTransport, err := c.getTransport(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -653,7 +748,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 		Host:   downloadCfg.Host,
 		Path:   downloadCfg.NormalizedPath(),
 	}
-	pr, pw := io.Pipe()
+	pr, pw := httputils.NewUploadPipe()
 
 	conn := &Conn{writer: pw}
 
@@ -661,20 +756,23 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 
 	// Async download: avoid blocking on CDN response header buffering
 	gotConn := make(chan bool, 1)
+	report := dialreport.From(ctx) // P73
 
-	reqCtx, reqCancel := context.WithCancel(c.ctx) // reqCtx must alive during conn not closed
+	reqCtx, reqCancel := context.WithCancel(dialreport.KeepBudget(c.ctx, ctx)) // reqCtx must alive during conn not closed
 	stop := contextutils.AfterFunc(ctx, reqCancel) // temporarily connect ctx with reqCtx when dialing
 	defer stop()                                   // disconnect ctx with reqCtx after dialing
 
-	addrCtx := httputils.NewAddrContext(&conn.NetAddr, reqCtx)
-	downloadCtx := httptrace.WithClientTrace(addrCtx, &httptrace.ClientTrace{
+	downloadCtx := httputils.NewAddrContext(&conn.NetAddr, httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
+			if info.Reused {
+				report.Reused()
+			}
 			select {
 			case gotConn <- true:
 			default: // GotConn maybe called multiple times, ignore the second and later calls
 			}
 		},
-	})
+	}))
 
 	downloadReq, err := http.NewRequestWithContext(
 		downloadCtx,
@@ -698,7 +796,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 	downloadReq.Host = downloadCfg.Host
 
 	uploadReq, err := http.NewRequestWithContext(
-		reqCtx,
+		context.WithValue(reqCtx, noAnswerKey{}, true),
 		c.cfg.GetNormalizedUplinkHTTPMethod(),
 		streamURL.String(),
 		pr,
@@ -723,15 +821,18 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 	go func() {
 		resp, err := downloadTransport.RoundTrip(downloadReq)
 		if err != nil {
+			report.Done(false)
 			wrc.CloseWithError(err)
 			close(gotConn)
 			return
 		}
 		if resp.StatusCode != http.StatusOK {
 			_ = resp.Body.Close()
+			report.Done(false)
 			wrc.CloseWithError(fmt.Errorf("xhttp stream-up download bad status: %s", resp.Status))
 			return
 		}
+		report.Done(true)
 		wrc.Set(resp.Body)
 	}()
 
@@ -764,8 +865,9 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 	}()
 
 	conn.reader = wrc
+	conn.onBusyClose = func() { abandonBusy(downloadTransport) }
 	conn.onClose = func() {
-		_ = pr.Close()
+		report.Done(false)
 		httputils.CloseTransport(uploadTransport)
 		httputils.CloseTransport(downloadTransport)
 		reqCancel()
@@ -775,7 +877,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
-	uploadTransport, downloadTransport, err := c.getTransport()
+	uploadTransport, downloadTransport, err := c.getTransport(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -793,26 +895,30 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 	}
 
 	postBytes, maxInFlight, maxUnacked := packetUpLimits(c.scMaxEachPostBytes.Rand(), int(packetUpMaxInFlight.Load()))
-	writer := newPacketUpWriterWithWindow(c.ctx, c.cfg, postBytes, c.scMinPostsIntervalMs,
-		sessionID, uploadTransport, maxInFlight, maxUnacked)
-	conn := &Conn{writer: writer}
+	// The writer is created once the download has connected: its cancel
+	// context hangs on c.ctx, and an early return would leave it there until
+	// Client.Close.
+	conn := &Conn{}
 
 	// Async download: avoid blocking on CDN response header buffering
 	gotConn := make(chan bool, 1)
+	report := dialreport.From(ctx) // P73
 
-	reqCtx, reqCancel := context.WithCancel(c.ctx) // reqCtx must alive during conn not closed
+	reqCtx, reqCancel := context.WithCancel(dialreport.KeepBudget(c.ctx, ctx)) // reqCtx must alive during conn not closed
 	stop := contextutils.AfterFunc(ctx, reqCancel) // temporarily connect ctx with reqCtx when dialing
 	defer stop()                                   // disconnect ctx with reqCtx after dialing
 
-	addrCtx := httputils.NewAddrContext(&conn.NetAddr, reqCtx)
-	downloadCtx := httptrace.WithClientTrace(addrCtx, &httptrace.ClientTrace{
+	downloadCtx := httputils.NewAddrContext(&conn.NetAddr, httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
+			if info.Reused {
+				report.Reused()
+			}
 			select {
 			case gotConn <- true:
 			default: // GotConn maybe called multiple times, ignore the second and later calls
 			}
 		},
-	})
+	}))
 
 	downloadReq, err := http.NewRequestWithContext(
 		downloadCtx,
@@ -839,15 +945,18 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 	go func() {
 		resp, err := downloadTransport.RoundTrip(downloadReq)
 		if err != nil {
+			report.Done(false)
 			wrc.CloseWithError(err)
 			close(gotConn)
 			return
 		}
 		if resp.StatusCode != http.StatusOK {
 			_ = resp.Body.Close()
+			report.Done(false)
 			wrc.CloseWithError(fmt.Errorf("xhttp packet-up download bad status: %s", resp.Status))
 			return
 		}
+		report.Done(true)
 		wrc.Set(resp.Body)
 	}()
 
@@ -860,8 +969,16 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 		return nil, err
 	}
 
+	conn.writer = newPacketUpWriterWithWindow(c.ctx, c.cfg, postBytes, c.scMinPostsIntervalMs,
+		sessionID, uploadTransport, maxInFlight, maxUnacked)
 	conn.reader = wrc
+	conn.onGiveUp = func() {
+		giveUp(uploadTransport)
+		giveUp(downloadTransport)
+	}
+	conn.onBusyClose = func() { abandonBusy(downloadTransport) }
 	conn.onClose = func() {
+		report.Done(false)
 		// uploadTransport already closed by writer
 		httputils.CloseTransport(downloadTransport)
 		reqCancel()

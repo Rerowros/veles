@@ -5,19 +5,13 @@ import (
 	"fmt"
 	"github.com/metacubex/mihomo/component/resolver"
 	"net"
-	"runtime"
-	"sync"
-	"time"
 
-	"github.com/metacubex/mihomo/common/deque"
 	"github.com/metacubex/mihomo/component/ca"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/metacubex/tls"
 	D "github.com/miekg/dns"
 )
-
-const maxOldDotConns = 8
 
 type dnsOverTLS struct {
 	port           string
@@ -27,8 +21,7 @@ type dnsOverTLS struct {
 	nameCertVerify string
 	disableReuse   bool
 
-	access      sync.Mutex
-	connections deque.Deque[net.Conn] // LIFO
+	pool streamPool // P71
 }
 
 var _ dnsClient = (*dnsOverTLS)(nil)
@@ -39,83 +32,7 @@ func (t *dnsOverTLS) Address() string {
 }
 
 func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
-	// miekg/dns ExchangeContext doesn't respond to context cancel.
-	// this is a workaround
-	type result struct {
-		msg *D.Msg
-		err error
-	}
-	ch := make(chan result, 1)
-
-	go func() {
-		var msg *D.Msg
-		var err error
-		defer func() { ch <- result{msg, err} }()
-		for { // retry loop; only retry when reusing old conn
-			err = ctx.Err() // check context first
-			if err != nil {
-				return
-			}
-
-			var conn net.Conn
-			isOldConn := true
-
-			if !t.disableReuse {
-				t.access.Lock()
-				if t.connections.Len() > 0 {
-					conn = t.connections.PopBack()
-				}
-				t.access.Unlock()
-			}
-
-			if conn == nil {
-				conn, err = t.dialContext(ctx)
-				if err != nil {
-					return
-				}
-				isOldConn = false
-			}
-
-			dClient := &D.Client{
-				UDPSize: 4096,
-				Timeout: 5 * time.Second,
-			}
-			dConn := &D.Conn{
-				Conn:    conn,
-				UDPSize: dClient.UDPSize,
-			}
-
-			msg, _, err = dClient.ExchangeWithConn(m, dConn)
-			if err != nil {
-				_ = conn.Close()
-				conn = nil
-				if isOldConn { // retry
-					continue
-				}
-				return
-			}
-
-			if !t.disableReuse {
-				t.access.Lock()
-				if t.connections.Len() >= maxOldDotConns {
-					oldConn := t.connections.PopFront()
-					go oldConn.Close() // close in a new goroutine, not blocking the current task
-				}
-				t.connections.PushBack(conn)
-				t.access.Unlock()
-			} else {
-				_ = conn.Close()
-			}
-			return
-		}
-	}()
-
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case ret := <-ch:
-		return ret.msg, ret.err
-	}
+	return t.pool.exchange(ctx, m, !t.disableReuse)
 }
 
 func (t *dnsOverTLS) dialContext(ctx context.Context) (net.Conn, error) {
@@ -145,22 +62,7 @@ func (t *dnsOverTLS) dialContext(ctx context.Context) (net.Conn, error) {
 	return conn, nil
 }
 
-func (t *dnsOverTLS) ResetConnection() {
-	if !t.disableReuse {
-		t.access.Lock()
-		for t.connections.Len() > 0 {
-			oldConn := t.connections.PopFront()
-			go oldConn.Close() // close in a new goroutine, not blocking the current task
-		}
-		t.access.Unlock()
-	}
-}
-
-func (t *dnsOverTLS) Close() error {
-	runtime.SetFinalizer(t, nil)
-	t.ResetConnection()
-	return nil
-}
+func (t *dnsOverTLS) ResetConnection() { t.pool.reset() }
 
 func newDoTClient(addr string, resolver resolver.Resolver, params map[string]string, proxyAdapter C.ProxyAdapter, proxyName string) *dnsOverTLS {
 	host, port, _ := net.SplitHostPort(addr)
@@ -169,7 +71,8 @@ func newDoTClient(addr string, resolver resolver.Resolver, params map[string]str
 		host:   host,
 		dialer: newDNSDialer(resolver, proxyAdapter, proxyName),
 	}
-	c.connections.SetBaseCap(maxOldDotConns)
+	c.pool.dial = c.dialContext
+	c.pool.max = streamMaxTLS
 	if params["skip-cert-verify"] == "true" {
 		c.skipCertVerify = true
 	}
@@ -177,6 +80,5 @@ func newDoTClient(addr string, resolver resolver.Resolver, params map[string]str
 	if params["disable-reuse"] == "true" {
 		c.disableReuse = true
 	}
-	runtime.SetFinalizer(c, (*dnsOverTLS).Close)
 	return c
 }

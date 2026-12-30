@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" role="img" aria-labelledby="t d">
   <title id="t">Veles</title>
-  <desc id="d">Ядро на базе Mihomo v1.19.33: 18 улучшений, лицензия GPL-3.0</desc>
+  <desc id="d">Ядро на базе Mihomo v1.19.36, лицензия GPL-3.0</desc>
   <style>
     :root { --bg:#f6f3ea; --line:#ddd6c3; --ink:#23291f; --muted:#5d6455; --accent:#a85f00; }
     @media (prefers-color-scheme: dark) { :root { --bg:#161a14; --line:#30372b; --ink:#f0ece0; --muted:#a3aa98; --accent:#e8a33d; } }
@@ -18,12 +18,8 @@
   <text x="222" y="118" font-size="84" font-weight="700" letter-spacing="1">Veles</text>
   <text class="sub" x="224" y="162">Ядро на базе Mihomo: подключение к новым серверам Xray и быстрая отправка</text>
   <line x1="56" y1="208" x2="1144" y2="208" stroke="var(--line)" stroke-width="2"/>
-  <text class="num" x="56" y="266">18</text>
-  <text class="cap" x="56" y="294">улучшений</text>
-  <text class="num" x="256" y="266">3</text>
-  <text class="cap" x="256" y="294">направления: маскировка, скорость, сервер</text>
-  <text class="num" x="640" y="266">v1.19.33</text>
-  <text class="cap" x="640" y="294">версия Mihomo в основе</text>
-  <text class="num" x="900" y="266">GPL-3.0</text>
-  <text class="cap" x="900" y="294">открытый код, как у Mihomo</text>
+  <text class="num" x="56" y="266">v1.19.36</text>
+  <text class="cap" x="56" y="294">версия Mihomo в основе</text>
+  <text class="num" x="376" y="266">GPL-3.0</text>
+  <text class="cap" x="376" y="294">открытый код, как у Mihomo</text>
 </svg>

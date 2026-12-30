@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"runtime"
 	"sync"
@@ -202,6 +203,11 @@ type BasicOption struct {
 	// P19: split the first TLS ClientHello of every TCP connection of this proxy (off when empty)
 	FragmentOpts fragment.Options `proxy:"fragment-opts,omitempty"`
 
+	// P51: options of the proxy's own TCP sockets, empty/0 keeps the system default. With
+	// dialer-proxy the proxy has no socket of its own and they have no effect.
+	TCPCongestion   string `proxy:"tcp-congestion,omitempty"`
+	TCPNotsentLowat int    `proxy:"tcp-notsent-lowat,omitempty"`
+
 	//
 	// The following parameters are used internally, assign value by the structure decoder are disallowed
 	//
@@ -212,20 +218,43 @@ type BasicOption struct {
 
 func (b *BasicOption) NewDialer(opts []dialer.Option) C.Dialer {
 	cDialer := b.DialerForAPI
+	var wayTo fragment.TTLDialer // P67: nil when the proxy has no socket of its own
 	if cDialer == nil {
 		if b.DialerProxy != "" {
 			cDialer = proxydialer.NewByName(b.DialerProxy, b.NewTunnel())
 		} else {
+			opts = append(opts, b.tcpOptions()...)
 			cDialer = dialer.NewDialer(opts...)
+			wayTo = ttlDialer(opts)
 		}
 	}
 	// If constructed directly with an invalid block, warn and leave fragmentation off.
 	if fragmentConfig, err := b.FragmentOpts.Parse(); err != nil {
 		log.Warnln("ignore unsupported fragment-opts: %s", err.Error())
 	} else {
-		cDialer = fragment.NewDialer(cDialer, fragmentConfig)
+		cDialer = fragment.NewDialer(cDialer, fragmentConfig, wayTo)
 	}
 	return cDialer
+}
+
+func ttlDialer(opts []dialer.Option) fragment.TTLDialer {
+	return func(ttl int) C.Dialer {
+		return dialer.NewDialer(append(opts[:len(opts):len(opts)], dialer.WithTTL(ttl))...)
+	}
+}
+
+// tcpOptions returns the dialer options of tcp-congestion and tcp-notsent-lowat (P51). A value out of
+// range warns and stays off, as fragment-opts does.
+func (b *BasicOption) tcpOptions() (opts []dialer.Option) {
+	if b.TCPCongestion != "" {
+		opts = append(opts, dialer.WithTCPCongestion(b.TCPCongestion))
+	}
+	if b.TCPNotsentLowat < 0 || b.TCPNotsentLowat > math.MaxInt32 {
+		log.Warnln("ignore invalid tcp-notsent-lowat: %d", b.TCPNotsentLowat)
+	} else if b.TCPNotsentLowat != 0 {
+		opts = append(opts, dialer.WithTCPNotsentLowat(b.TCPNotsentLowat))
+	}
+	return
 }
 
 func (b *BasicOption) NewTunnel() C.Tunnel {

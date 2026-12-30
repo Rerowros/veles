@@ -14,7 +14,6 @@ type TrojanOption struct {
 	Users           []TrojanUser   `inbound:"users"`
 	WsPath          string         `inbound:"ws-path,omitempty"`
 	GrpcServiceName string         `inbound:"grpc-service-name,omitempty"`
-	FallbackPage    string         `inbound:"fallback-page,omitempty"`
 	Certificate     string         `inbound:"certificate,omitempty"`
 	PrivateKey      string         `inbound:"private-key,omitempty"`
 	ClientAuthType  string         `inbound:"client-auth-type,omitempty"`
@@ -53,7 +52,7 @@ type Trojan struct {
 }
 
 func NewTrojan(options *TrojanOption) (*Trojan, error) {
-	base, err := newStreamBase(&options.BaseOption)
+	base, err := NewBase(&options.BaseOption)
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +72,6 @@ func NewTrojan(options *TrojanOption) (*Trojan, error) {
 			Users:           users,
 			WsPath:          options.WsPath,
 			GrpcServiceName: options.GrpcServiceName,
-			FallbackPage:    options.FallbackPage,
 			Certificate:     options.Certificate,
 			PrivateKey:      options.PrivateKey,
 			ClientAuthType:  options.ClientAuthType,

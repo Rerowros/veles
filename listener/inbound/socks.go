@@ -36,7 +36,7 @@ type Socks struct {
 }
 
 func NewSocks(options *SocksOption) (*Socks, error) {
-	base, err := newStreamBase(&options.BaseOption)
+	base, err := NewBase(&options.BaseOption)
 	if err != nil {
 		return nil, err
 	}

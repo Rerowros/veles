@@ -62,7 +62,7 @@ func newUTLSClient(ctx context.Context, conn net.Conn, config *ClientConfig) (ne
 		Time:                   ntp.Now,
 		VerifyConnection:       verifier.VerifyConnection,
 	}, fingerprint)
-	verifier.UConn = uConn
+	verifier.UConn = uConn.UConn
 	// uTLS has no hook for JLS, so first let it build the complete fingerprint.
 	// JLS authenticates the exact serialized ClientHello with random zeroed;
 	// changing the random before the fingerprint is finalized would authenticate
@@ -71,7 +71,7 @@ func newUTLSClient(ctx context.Context, conn net.Conn, config *ClientConfig) (ne
 		return nil, true, err
 	}
 	if config.ALPN != nil {
-		overrideUTLSALPN(uConn, config.ALPN)
+		overrideUTLSALPN(uConn.UConn, config.ALPN)
 		if err := uConn.BuildHandshakeState(); err != nil {
 			return nil, true, err
 		}

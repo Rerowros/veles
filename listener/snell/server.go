@@ -11,13 +11,11 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
-	authStore "github.com/metacubex/mihomo/listener/auth"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/listener/jls"
 	"github.com/metacubex/mihomo/listener/restls"
@@ -30,7 +28,7 @@ import (
 const maxPacketLength = 0x3fff
 
 type Listener struct {
-	closed    atomic.Bool
+	closed    bool
 	config    LC.SnellServer
 	listeners []net.Listener
 	v6Mode    snell.V6Mode // only used for version 6
@@ -130,7 +128,7 @@ func New(config LC.SnellServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 			for {
 				conn, err := ln.Accept()
 				if err != nil {
-					if l.closed.Load() {
+					if l.closed {
 						return
 					}
 					continue
@@ -143,7 +141,7 @@ func New(config LC.SnellServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 }
 
 func (l *Listener) Close() error {
-	l.closed.Store(true)
+	l.closed = true
 	var retErr error
 	for _, ln := range l.listeners {
 		if err := ln.Close(); err != nil {
@@ -173,13 +171,6 @@ func (l *Listener) HandleConn(rawConn net.Conn, tunnel C.Tunnel, additions ...in
 	if loaded {
 		additions = append(append([]inbound.Addition(nil), additions...), inbound.WithInUser(user))
 	}
-	// The PSK is only proven by the first request decrypting: until it has
-	// been read, a client that sends nothing or trickles bytes is cut at the
-	// handshake deadline, as on the VLESS/Trojan listeners. The deadline is
-	// lifted once the first request header has been parsed, so a long-lived
-	// connection (or a reused one waiting for its next request) is unaffected.
-	authStore.SetHandshakeDeadline(rawConn)
-	handshakeDone := func() { authStore.ClearHandshakeDeadline(rawConn) }
 	conn := rawConn
 	switch l.config.ObfsMode {
 	case "http":
@@ -197,17 +188,14 @@ func (l *Listener) HandleConn(rawConn net.Conn, tunnel C.Tunnel, additions ...in
 		stream = snell.ServerStreamConn(conn, []byte(l.config.Psk), l.config.Version)
 	}
 	for {
-		reuse, err := l.handleRequest(stream, handshakeDone, tunnel, additions...)
+		reuse, err := l.handleRequest(stream, tunnel, additions...)
 		if err != nil || !reuse {
 			return
 		}
-		handshakeDone = func() {}
 	}
 }
 
-// handleRequest serves one request; handshakeDone is called once its header
-// has been parsed.
-func (l *Listener) handleRequest(stream *snell.Snell, handshakeDone func(), tunnel C.Tunnel, additions ...inbound.Addition) (bool, error) {
+func (l *Listener) handleRequest(stream *snell.Snell, tunnel C.Tunnel, additions ...inbound.Addition) (bool, error) {
 	br := bufio.NewReader(stream)
 	version, err := br.ReadByte()
 	if err != nil {
@@ -222,7 +210,6 @@ func (l *Listener) handleRequest(stream *snell.Snell, handshakeDone func(), tunn
 		return false, err
 	}
 	if command == snell.CommandPing {
-		handshakeDone()
 		_, _ = stream.Write([]byte{snell.CommandPong})
 		return false, nil
 	}
@@ -234,12 +221,11 @@ func (l *Listener) handleRequest(stream *snell.Snell, handshakeDone func(), tunn
 
 	switch command {
 	case snell.CommandConnect, snell.CommandConnectV2:
-		return l.handleTCP(stream, br, command == snell.CommandConnectV2, clientID, handshakeDone, tunnel, additions...)
+		return l.handleTCP(stream, br, command == snell.CommandConnectV2, clientID, tunnel, additions...)
 	case snell.CommandUDP:
 		if !l.config.UDP {
 			return false, errors.New("snell UDP is disabled")
 		}
-		handshakeDone()
 		return false, l.handleUDP(stream, clientID, tunnel, additions...)
 	default:
 		return false, fmt.Errorf("snell unknown command: %d", command)
@@ -261,7 +247,7 @@ func readClientID(r *bufio.Reader) (string, error) {
 	return string(id), nil
 }
 
-func (l *Listener) handleTCP(stream *snell.Snell, br *bufio.Reader, reuse bool, clientID string, handshakeDone func(), tunnel C.Tunnel, additions ...inbound.Addition) (bool, error) {
+func (l *Listener) handleTCP(stream *snell.Snell, br *bufio.Reader, reuse bool, clientID string, tunnel C.Tunnel, additions ...inbound.Addition) (bool, error) {
 	hostLen, err := br.ReadByte()
 	if err != nil {
 		return false, err
@@ -278,14 +264,18 @@ func (l *Listener) handleTCP(stream *snell.Snell, br *bufio.Reader, reuse bool, 
 	if _, err := io.ReadFull(br, portBytes[:]); err != nil {
 		return false, err
 	}
-	handshakeDone()
 
 	metadata := l.metadata(C.TCP, string(hostBytes), binary.BigEndian.Uint16(portBytes[:]), stream, clientID, additions...)
-	conn := &tcpRequestConn{
+	// The tunnel stops its unfinished sniffing peek with SetReadDeadline, the
+	// Snell record layer is stateful (the AEAD nonce is advanced as soon as the
+	// record header is decrypted), so a deadline that interrupts io.ReadFull
+	// while the record body is still in flight desynchronizes the whole stream.
+	// Read through N.NewDeadlineConn to keep the underlying read running.
+	conn := N.NewDeadlineConn(&tcpRequestConn{
 		Conn:   stream,
 		reader: br,
 		reuse:  reuse,
-	}
+	})
 	tunnel.HandleTCPConn(conn, metadata)
 	if !reuse {
 		return false, nil

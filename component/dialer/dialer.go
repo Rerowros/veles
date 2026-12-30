@@ -159,6 +159,8 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 
 	if DefaultSocketHook != nil { // ignore interfaceName, routingMark and tfo when DefaultSocketHook not null (in CMFA)
 		socketHookToToDialer(dialer)
+		tcpTuneToDialer(dialer, network, opt)
+		ttlToDialer(dialer, network, opt)
 	} else {
 		if opt.interfaceName == "" {
 			opt.interfaceName = DefaultInterface.Load()
@@ -183,11 +185,21 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 		if opt.routingMark != 0 {
 			bindMarkToDialer(opt.routingMark, dialer, network, destination)
 		}
+		tcpTuneToDialer(dialer, network, opt)
+		ttlToDialer(dialer, network, opt)
 		if opt.tfo && !DisableTFO {
 			return dialTFO(ctx, *dialer, network, address)
 		}
 	}
 
+	if strings.HasPrefix(network, "tcp") {
+		// A longer tcp-connect-timeout is there for slow handshakes. A server that does
+		// not even answer the SYN still fails after DefaultTCPTimeout, so the caller can
+		// try the next address or another proxy within the same budget.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultTCPTimeout)
+		defer cancel()
+	}
 	return dialer.DialContext(ctx, network, address)
 }
 

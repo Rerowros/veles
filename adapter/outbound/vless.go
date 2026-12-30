@@ -14,6 +14,7 @@ import (
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/dialreport"
 	"github.com/metacubex/mihomo/component/ech"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
@@ -25,7 +26,6 @@ import (
 	"github.com/metacubex/mihomo/transport/vless"
 	"github.com/metacubex/mihomo/transport/vless/encryption"
 	"github.com/metacubex/mihomo/transport/vmess"
-	"github.com/metacubex/mihomo/transport/xdrive"
 	"github.com/metacubex/mihomo/transport/xhttp"
 
 	"github.com/metacubex/http"
@@ -48,19 +48,12 @@ type Vless struct {
 	gunClient *gun.Client
 	// for xhttp
 	xhttpClient *xhttp.Client
-	// for xdrive
-	xdriveClient *xdrive.Client
 
 	echConfig       *ech.Config
 	shadowTLSConfig *shadowtls.Config
 	restlsConfig    *restls.Config
 	jlsConfig       *jls.Config
 	realityConfig   *tlsC.RealityConfig
-	// QUIC session caches are non-nil only when enable-session-resumption is
-	// set. Main and download legs stay separate because their TLS policies may
-	// differ even when their address and SNI are identical.
-	quicSessions         tls.ClientSessionCache
-	downloadQUICSessions tls.ClientSessionCache
 }
 
 type VlessOption struct {
@@ -88,7 +81,6 @@ type VlessOption struct {
 	GrpcOpts          GrpcOptions       `proxy:"grpc-opts,omitempty"`
 	WSOpts            WSOptions         `proxy:"ws-opts,omitempty"`
 	XHTTPOpts         XHTTPOptions      `proxy:"xhttp-opts,omitempty"`
-	XDriveOpts        XDriveOptions     `proxy:"xdrive-opts,omitempty"`
 	WSHeaders         map[string]string `proxy:"ws-headers,omitempty"`
 	SkipCertVerify    bool              `proxy:"skip-cert-verify,omitempty"`
 	NameCertVerify    string            `proxy:"name-cert-verify,omitempty"`
@@ -97,74 +89,35 @@ type VlessOption struct {
 	PrivateKey        string            `proxy:"private-key,omitempty"`
 	ServerName        string            `proxy:"servername,omitempty"`
 	ClientFingerprint string            `proxy:"client-fingerprint,omitempty"`
-	// EnableSessionResumption enables TLS session resumption only for the QUIC
-	// connections used by XHTTP over HTTP/3. It defaults to false.
-	EnableSessionResumption bool `proxy:"enable-session-resumption,omitempty"`
 }
 
 type XHTTPOptions struct {
-	Path                 string                 `proxy:"path,omitempty"`
-	Host                 string                 `proxy:"host,omitempty"`
-	Mode                 string                 `proxy:"mode,omitempty"`
-	Headers              map[string]string      `proxy:"headers,omitempty"`
-	NoGRPCHeader         bool                   `proxy:"no-grpc-header,omitempty"`
-	XPaddingBytes        string                 `proxy:"x-padding-bytes,omitempty"`
-	XPaddingObfsMode     bool                   `proxy:"x-padding-obfs-mode,omitempty"`
-	XPaddingKey          string                 `proxy:"x-padding-key,omitempty"`
-	XPaddingHeader       string                 `proxy:"x-padding-header,omitempty"`
-	XPaddingPlacement    string                 `proxy:"x-padding-placement,omitempty"`
-	XPaddingMethod       string                 `proxy:"x-padding-method,omitempty"`
-	UplinkHTTPMethod     string                 `proxy:"uplink-http-method,omitempty"`
-	SessionPlacement     string                 `proxy:"session-placement,omitempty"`
-	SessionKey           string                 `proxy:"session-key,omitempty"`
-	SessionTable         string                 `proxy:"session-table,omitempty"`
-	SessionLength        string                 `proxy:"session-length,omitempty"`
-	SeqPlacement         string                 `proxy:"seq-placement,omitempty"`
-	SeqKey               string                 `proxy:"seq-key,omitempty"`
-	UplinkDataPlacement  string                 `proxy:"uplink-data-placement,omitempty"`
-	UplinkDataKey        string                 `proxy:"uplink-data-key,omitempty"`
-	UplinkChunkSize      string                 `proxy:"uplink-chunk-size,omitempty"`
-	ScMaxEachPostBytes   string                 `proxy:"sc-max-each-post-bytes,omitempty"`
-	ScMinPostsIntervalMs string                 `proxy:"sc-min-posts-interval-ms,omitempty"`
-	ReuseSettings        *XHTTPReuseSettings    `proxy:"reuse-settings,omitempty"` // aka XMUX
-	DownloadSettings     *XHTTPDownloadSettings `proxy:"download-settings,omitempty"`
-}
-
-// XDriveOptions configures the xdrive transport: a byte stream split into
-// numbered segment objects in a cloud folder that both peers poll. It is the
-// same protocol as Xray-core transport/internet/xdrive, so a mihomo client can
-// talk to an Xray server and vice versa. The cloud service provides the
-// transport security (HTTPS); do not put TLS on top of the stream.
-type XDriveOptions struct {
-	Service           string   `proxy:"service,omitempty"`
-	RemoteFolder      string   `proxy:"remote-folder,omitempty"`
-	Secrets           []string `proxy:"secrets,omitempty"`
-	Template          string   `proxy:"template,omitempty"`
-	SegmentBytes      int      `proxy:"segment-bytes,omitempty"`
-	FlushIntervalMs   int      `proxy:"flush-interval-ms,omitempty"`
-	PollIntervalMs    int      `proxy:"poll-interval-ms,omitempty"`
-	MaxPollIntervalMs int      `proxy:"max-poll-interval-ms,omitempty"`
-	EagerWindowMs     int      `proxy:"eager-window-ms,omitempty"`
-	HoleTimeoutMs     int      `proxy:"hole-timeout-ms,omitempty"`
-	SessionTTLSeconds int      `proxy:"session-ttl-seconds,omitempty"`
-	Concurrency       int      `proxy:"concurrency,omitempty"`
-}
-
-func (o XDriveOptions) Build() *xdrive.Config {
-	return &xdrive.Config{
-		Service:         o.Service,
-		RemoteFolder:    o.RemoteFolder,
-		Secrets:         o.Secrets,
-		Template:        o.Template,
-		SegmentBytes:    o.SegmentBytes,
-		FlushInterval:   time.Duration(o.FlushIntervalMs) * time.Millisecond,
-		PollInterval:    time.Duration(o.PollIntervalMs) * time.Millisecond,
-		MaxPollInterval: time.Duration(o.MaxPollIntervalMs) * time.Millisecond,
-		EagerWindow:     time.Duration(o.EagerWindowMs) * time.Millisecond,
-		HoleTimeout:     time.Duration(o.HoleTimeoutMs) * time.Millisecond,
-		SessionTTL:      time.Duration(o.SessionTTLSeconds) * time.Second,
-		Concurrency:     o.Concurrency,
-	}
+	Path                      string                 `proxy:"path,omitempty"`
+	Host                      string                 `proxy:"host,omitempty"`
+	Mode                      string                 `proxy:"mode,omitempty"`
+	Headers                   map[string]string      `proxy:"headers,omitempty"`
+	NoGRPCHeader              bool                   `proxy:"no-grpc-header,omitempty"`
+	XPaddingBytes             string                 `proxy:"x-padding-bytes,omitempty"`
+	XPaddingObfsMode          bool                   `proxy:"x-padding-obfs-mode,omitempty"`
+	XPaddingKey               string                 `proxy:"x-padding-key,omitempty"`
+	XPaddingHeader            string                 `proxy:"x-padding-header,omitempty"`
+	XPaddingPlacement         string                 `proxy:"x-padding-placement,omitempty"`
+	XPaddingMethod            string                 `proxy:"x-padding-method,omitempty"`
+	UplinkHTTPMethod          string                 `proxy:"uplink-http-method,omitempty"`
+	SessionPlacement          string                 `proxy:"session-placement,omitempty"`
+	SessionKey                string                 `proxy:"session-key,omitempty"`
+	SessionTable              string                 `proxy:"session-table,omitempty"`
+	SessionLength             string                 `proxy:"session-length,omitempty"`
+	SeqPlacement              string                 `proxy:"seq-placement,omitempty"`
+	SeqKey                    string                 `proxy:"seq-key,omitempty"`
+	UplinkDataPlacement       string                 `proxy:"uplink-data-placement,omitempty"`
+	UplinkDataKey             string                 `proxy:"uplink-data-key,omitempty"`
+	UplinkChunkSize           string                 `proxy:"uplink-chunk-size,omitempty"`
+	ScMaxEachPostBytes        string                 `proxy:"sc-max-each-post-bytes,omitempty"`
+	ScMinPostsIntervalMs      string                 `proxy:"sc-min-posts-interval-ms,omitempty"`
+	MaxReceiveBufferPerStream int                    `proxy:"max-receive-buffer-per-stream,omitempty"`
+	ReuseSettings             *XHTTPReuseSettings    `proxy:"reuse-settings,omitempty"` // aka XMUX
+	DownloadSettings          *XHTTPDownloadSettings `proxy:"download-settings,omitempty"`
 }
 
 type XHTTPReuseSettings struct {
@@ -178,10 +131,11 @@ type XHTTPReuseSettings struct {
 
 type XHTTPDownloadSettings struct {
 	// xhttp part
-	Path          *string             `proxy:"path,omitempty"`
-	Host          *string             `proxy:"host,omitempty"`
-	Headers       *map[string]string  `proxy:"headers,omitempty"`
-	ReuseSettings *XHTTPReuseSettings `proxy:"reuse-settings,omitempty"` // aka XMUX
+	Path                      *string             `proxy:"path,omitempty"`
+	Host                      *string             `proxy:"host,omitempty"`
+	Headers                   *map[string]string  `proxy:"headers,omitempty"`
+	ReuseSettings             *XHTTPReuseSettings `proxy:"reuse-settings,omitempty"` // aka XMUX
+	MaxReceiveBufferPerStream *int                `proxy:"max-receive-buffer-per-stream,omitempty"`
 	// proxy part
 	Server            *string           `proxy:"server,omitempty"`
 	Port              *int              `proxy:"port,omitempty"`
@@ -304,8 +258,6 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 		break // already handle in dialContext
 	case "xhttp":
 		break // already handle in dialContext
-	case "xdrive":
-		break // already handle in dialContext
 	default:
 		// default tcp network
 		// handle TLS
@@ -394,16 +346,25 @@ func (v *Vless) dialContext(ctx context.Context) (c net.Conn, err error) {
 		return v.gunClient.Dial()
 	case "xhttp":
 		return v.xhttpClient.Dial(ctx)
-	case "xdrive":
-		return v.xdriveClient.Dial(ctx)
 	default:
 	}
 	return v.dialer.DialContext(ctx, "tcp", v.addr)
 }
 
+// answersLate reports a transport whose dial proves nothing (P77). gRPC returns before it has
+// connected. XHTTP with download-settings has two servers and hears only the one it
+// downloads from; the first byte of the site shows that the upload got through too.
+func (v *Vless) answersLate() bool {
+	return v.option.Network == "grpc" || v.option.Network == "xhttp" && v.option.XHTTPOpts.DownloadSettings != nil
+}
+
 // DialContext implements C.ProxyAdapter
 func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
-	c, err := v.dialContext(ctx)
+	dialCtx, late := ctx, v.answersLate()
+	if late {
+		dialCtx = dialreport.Hide(ctx)
+	}
+	c, err := v.dialContext(dialCtx)
 	if err != nil {
 		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
 	}
@@ -414,6 +375,9 @@ func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn
 	c, err = v.StreamConnContext(ctx, c, metadata)
 	if err != nil {
 		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+	}
+	if late {
+		return unproven(ctx, NewConn(c, v)), nil
 	}
 	return NewConn(c, v), err
 }
@@ -481,11 +445,6 @@ func (v *Vless) Close() error {
 			errs = append(errs, err)
 		}
 	}
-	if v.xdriveClient != nil {
-		if err := v.xdriveClient.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
 	return errors.Join(errs...)
 }
 
@@ -523,14 +482,8 @@ func parseVlessAddr(metadata *C.Metadata, xudp bool) *vless.DstAddr {
 // dialH3QUIC opens an XHTTP HTTP/3 connection. A fresh TLS config is built by
 // the caller for every dial, so attaching the outbound's cache here cannot
 // affect non-QUIC transports or another proxy.
-func (v *Vless) dialH3QUIC(ctx context.Context, addr string, tlsConfig *tls.Config, cfg *quic.Config, sessions tls.ClientSessionCache) (*quic.Conn, error) {
-	if sessions != nil {
-		tlsConfig.ClientSessionCache = sessions
-	}
+func (v *Vless) dialH3QUIC(ctx context.Context, addr string, tlsConfig *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
 	_, quicConn, err := common.DialQuic(ctx, addr, v.DialOptions(), v.dialer, tlsConfig, cfg, common.DialQuicOption{Early: true})
-	if err == nil && sessions != nil {
-		logQUICResumption(v.Name(), quicConn)
-	}
 	return quicConn, err
 }
 
@@ -686,13 +639,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 			option.GrpcOpts.MinStreams,
 			option.GrpcOpts.MaxStreams,
 		)
-	case "xdrive":
-		v.xdriveClient, err = xdrive.NewClient(option.XDriveOpts.Build())
-		if err != nil {
-			return nil, err
-		}
 	case "xhttp":
-		v.quicSessions = newQUICSessionCache(option.EnableSessionResumption)
 		requestHost := v.option.XHTTPOpts.Host
 		if requestHost == "" {
 			if v.option.ServerName != "" {
@@ -705,6 +652,10 @@ func NewVless(option VlessOption) (*Vless, error) {
 			}
 		}
 
+		h2ReceiveWindow := option.XHTTPOpts.MaxReceiveBufferPerStream
+		if h2ReceiveWindow < 0 || int64(h2ReceiveWindow) > 1<<31-1 {
+			return nil, fmt.Errorf("xhttp max-receive-buffer-per-stream must be between 0 and 2147483647 bytes")
+		}
 		var hKeepAlivePeriod time.Duration
 
 		var reuseCfg *xhttp.ReuseConfig
@@ -744,6 +695,10 @@ func NewVless(option VlessOption) (*Vless, error) {
 			ScMaxEachPostBytes:   v.option.XHTTPOpts.ScMaxEachPostBytes,
 			ScMinPostsIntervalMs: v.option.XHTTPOpts.ScMinPostsIntervalMs,
 			ReuseConfig:          reuseCfg,
+		}
+		look, userAgent := xhttp.LookOf(v.option.ClientFingerprint, v.realityConfig != nil) // P89
+		if !xhttp.OnlyH3(v.option.ALPN) {
+			cfg.UserAgent = userAgent
 		}
 
 		makeTransport := func() http.RoundTripper {
@@ -786,10 +741,12 @@ func NewVless(option VlessOption) (*Vless, error) {
 					if err != nil {
 						return nil, err
 					}
-					return v.dialH3QUIC(ctx, v.addr, tlsConfig, cfg, v.quicSessions)
+					return v.dialH3QUIC(ctx, v.addr, tlsConfig, cfg)
 				},
 				v.option.ALPN,
 				hKeepAlivePeriod,
+				h2ReceiveWindow,
+				look,
 			)
 		}
 		var makeDownloadTransport func() http.RoundTripper
@@ -884,6 +841,10 @@ func NewVless(option VlessOption) (*Vless, error) {
 			}
 
 			downloadHKeepAlivePeriod := hKeepAlivePeriod
+			downloadH2ReceiveWindow := lo.FromPtrOr(ds.MaxReceiveBufferPerStream, h2ReceiveWindow)
+			if downloadH2ReceiveWindow < 0 || int64(downloadH2ReceiveWindow) > 1<<31-1 {
+				return nil, fmt.Errorf("xhttp download-settings.max-receive-buffer-per-stream must be between 0 and 2147483647 bytes")
+			}
 
 			downloadCfg := *cfg // make a copy
 			downloadCfg.Host = downloadHost
@@ -901,8 +862,13 @@ func NewVless(option VlessOption) (*Vless, error) {
 				downloadHKeepAlivePeriod = time.Duration(ds.ReuseSettings.HKeepAlivePeriod) * time.Second
 			}
 
+			downloadLook, downloadUserAgent := xhttp.LookOf(downloadClientFingerprint, downloadRealityCfg != nil)
+			downloadCfg.UserAgent = ""
+			if !xhttp.OnlyH3(downloadALPN) {
+				downloadCfg.UserAgent = downloadUserAgent
+			}
+
 			cfg.DownloadConfig = &downloadCfg
-			v.downloadQUICSessions = newQUICSessionCache(option.EnableSessionResumption)
 
 			makeDownloadTransport = func() http.RoundTripper {
 				return xhttp.NewTransport(
@@ -974,10 +940,12 @@ func NewVless(option VlessOption) (*Vless, error) {
 						if err != nil {
 							return nil, err
 						}
-						return v.dialH3QUIC(ctx, downloadAddr, tlsConfig, cfg, v.downloadQUICSessions)
+						return v.dialH3QUIC(ctx, downloadAddr, tlsConfig, cfg)
 					},
 					downloadALPN,
 					downloadHKeepAlivePeriod,
+					downloadH2ReceiveWindow,
+					downloadLook,
 				)
 			}
 		}

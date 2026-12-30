@@ -359,7 +359,7 @@ func TestVelesXHTTPChrome155XrayInterop(t *testing.T) {
 			require.NoError(t, velesMatrixRoundTrip(out, echoAddr, t))
 		})
 
-		t.Run("mlkem-fingerprint-firefox-p7", func(t *testing.T) {
+		t.Run("mlkem-firefox", func(t *testing.T) {
 			out, err := outbound.NewVless(outbound.VlessOption{
 				Name:              "xhttp_p7_reality",
 				Server:            "127.0.0.1",
@@ -367,13 +367,12 @@ func TestVelesXHTTPChrome155XrayInterop(t *testing.T) {
 				UUID:              velesMatrixUUID,
 				TLS:               true,
 				ServerName:        "localhost",
-				ClientFingerprint: "chrome",
+				ClientFingerprint: "firefox",
 				Network:           "xhttp",
 				RealityOpts: outbound.RealityOptions{
-					PublicKey:              pubB64,
-					ShortID:                velesMatrixShortID,
-					SupportX25519MLKEM768:  true,
-					MLKEMClientFingerprint: "firefox",
+					PublicKey:             pubB64,
+					ShortID:               velesMatrixShortID,
+					SupportX25519MLKEM768: true,
 				},
 				XHTTPOpts: outbound.XHTTPOptions{
 					Path: "/test-xhttp",

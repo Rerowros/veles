@@ -42,6 +42,7 @@ const (
 	MIERU
 	SUDOKU
 	TRUSTTUNNEL
+	NAIVE
 	SHADOWQUIC
 	INNER
 )
@@ -122,6 +123,8 @@ func (t Type) String() string {
 		return "Sudoku"
 	case TRUSTTUNNEL:
 		return "TrustTunnel"
+	case NAIVE:
+		return "Naive"
 	case SHADOWQUIC:
 		return "ShadowQuic"
 	case INNER:
@@ -172,6 +175,8 @@ func ParseType(t string) (*Type, error) {
 		res = SUDOKU
 	case "TRUSTTUNNEL":
 		res = TRUSTTUNNEL
+	case "NAIVE":
+		res = NAIVE
 	case "SHADOWQUIC":
 		res = SHADOWQUIC
 	case "INNER":
@@ -217,10 +222,6 @@ type Metadata struct {
 	RawDstAddr net.Addr `json:"-"`
 	// Only domain rule
 	SniffHost string `json:"sniffHost"`
-
-	// InSession is the record of the inbound user that authenticated the
-	// connection; nil for connections without such a user.
-	InSession InboundSession `json:"-"`
 }
 
 func (m *Metadata) RemoteAddress() string {

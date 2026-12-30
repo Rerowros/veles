@@ -13,6 +13,7 @@ import (
 	"github.com/metacubex/mihomo/common/lru"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/dialreport"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 
@@ -30,6 +31,7 @@ type LoadBalance struct {
 	strategyFn     strategyFn
 	testUrl        string
 	expectedStatus string
+	streaks        memberStreaks
 }
 
 type strategyFn = func(proxies []C.Proxy, metadata *C.Metadata, touch bool) C.Proxy
@@ -119,39 +121,50 @@ func jumpHash(key uint64, buckets int32) int32 {
 }
 
 // DialContext implements C.ProxyAdapter
-func (lb *LoadBalance) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Conn, err error) {
-	proxy := lb.Unwrap(metadata, true)
-	c, err = proxy.DialContext(ctx, metadata)
+func (lb *LoadBalance) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+	c, proxy, report, err := lb.dialMember(ctx, metadata, memberPicker{
+		now:  func() C.Proxy { return lb.Unwrap(metadata, true) },
+		next: lb.nextAlive,
+	})
 
 	if err == nil {
 		c.AppendToChains(lb)
+		report.WhenProven(func() { lb.dialedThrough(proxy) })
+		if !N.NeedHandshake(c) {
+			report.WhenProven(func() { lb.streaks.clear(proxy.Name()) })
+		}
 	} else {
-		lb.onDialFailed(proxy.Type(), err, lb.healthCheck)
+		if !callerGone(ctx) {
+			lb.onMemberFailed(proxy, err)
+		}
+		err = withDialedMember(err, lb, proxy)
 	}
 
 	if N.NeedHandshake(c) {
 		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
 			if err == nil {
-				lb.onDialSuccess()
+				report.WhenProven(func() { lb.streaks.clear(proxy.Name()) })
 			} else {
-				lb.onDialFailed(proxy.Type(), err, lb.healthCheck)
+				lb.onMemberFailed(proxy, err)
 			}
 		})
 	}
 
-	return
+	return c, err
 }
 
 // ListenPacketContext implements C.ProxyAdapter
 func (lb *LoadBalance) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (pc C.PacketConn, err error) {
-	defer func() {
-		if err == nil {
-			pc.AppendToChains(lb)
-		}
-	}()
-
 	proxy := lb.Unwrap(metadata, true)
-	return proxy.ListenPacketContext(ctx, metadata)
+	dialCtx, report := dialreport.With(ctx)
+	pc, err = proxy.ListenPacketContext(dialCtx, metadata)
+	if err == nil {
+		pc.AppendToChains(lb)
+		report.WhenProven(func() { lb.dialedThrough(proxy) })
+	} else if !callerGone(ctx) && serverPacketFailure(err) {
+		lb.onMemberFailed(proxy, err)
+	}
+	return pc, withDialedMember(err, lb, proxy)
 }
 
 // SupportUDP implements C.ProxyAdapter
@@ -245,6 +258,14 @@ func strategyStickySessions(url string, keyOf keyFn) strategyFn {
 			}
 		}
 
+		// The random picks above can miss the alive ones.
+		for i, proxy := range proxies {
+			if proxy.AliveForTestUrl(url) {
+				lruCache.Set(key, i)
+				return proxy
+			}
+		}
+
 		lruCache.Set(key, 0)
 		return proxies[0]
 	}
@@ -306,6 +327,7 @@ func NewLoadBalance(option GroupCommonOption, loadBalanceOption LoadBalanceOptio
 	default:
 		return nil, fmt.Errorf("%w: %s", errStrategy, loadBalanceOption.Strategy)
 	}
+	transferExpected, _ := utils.NewUnsignedRanges[uint16](option.ExpectedStatus)
 	return &LoadBalance{
 		GroupBase: NewGroupBase(GroupBaseOption{
 			Name:           option.Name,
@@ -319,6 +341,10 @@ func NewLoadBalance(option GroupCommonOption, loadBalanceOption LoadBalanceOptio
 			MaxFailedTimes: option.MaxFailedTimes,
 			EmptyFallback:  emptyFallback,
 			Providers:      providers,
+
+			TransferURL:      option.URL,
+			TransferState:    option.URL,
+			TransferExpected: transferExpected,
 		}),
 		strategyFn:     strategyFn,
 		disableUDP:     option.DisableUDP,
