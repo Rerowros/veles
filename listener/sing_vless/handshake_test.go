@@ -51,14 +51,21 @@ func (h echoAfterIdleHandler) NewPacketConnection(ctx context.Context, conn N.Pa
 func (h echoAfterIdleHandler) NewError(ctx context.Context, err error) {}
 
 // serveVlessOnce accepts one TCP connection and serves it with l.HandleConn.
+// Cleanup waits for the server goroutine, so it does not read handshakeTimeout
+// after the test has restored it.
 func serveVlessOnce(t *testing.T, l *Listener) net.Conn {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-done
+	})
 	go func() {
+		defer close(done)
 		c, err := ln.Accept()
 		if err != nil {
 			return

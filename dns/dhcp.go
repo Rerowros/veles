@@ -37,7 +37,7 @@ var _ dnsClient = (*dhcpClient)(nil)
 // Address implements dnsClient
 func (d *dhcpClient) Address() string {
 	addrs := make([]string, 0)
-	for _, c := range d.clients {
+	for _, c := range d.currentClients() {
 		addrs = append(addrs, c.Address())
 	}
 	return strings.Join(addrs, ",")
@@ -54,9 +54,17 @@ func (d *dhcpClient) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg,
 }
 
 func (d *dhcpClient) ResetConnection() {
-	for _, client := range d.clients {
+	for _, client := range d.currentClients() {
 		client.ResetConnection()
 	}
+}
+
+// currentClients returns the clients of the last DHCP answer. The slice is
+// replaced as a whole, never modified, so it is safe to use without the lock.
+func (d *dhcpClient) currentClients() []dnsClient {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	return d.clients
 }
 
 func (d *dhcpClient) resolve(ctx context.Context) ([]dnsClient, error) {

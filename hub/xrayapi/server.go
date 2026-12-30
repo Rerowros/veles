@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/component/loopback"
 	"github.com/metacubex/mihomo/log"
 
 	"github.com/metacubex/http"
@@ -23,6 +24,8 @@ const (
 	v2rayStats     = "/v2ray.core.app.stats.command.StatsService"
 
 	maxMessage = 4 << 20
+
+	controlName = "xray-api"
 )
 
 // Server is an Xray-compatible gRPC API endpoint. gRPC is HTTP/2 with a
@@ -30,6 +33,7 @@ const (
 // the HTTP/2 server mihomo already has, without the grpc-go dependency.
 type Server struct {
 	listen     string
+	insecure   bool
 	httpServer *http.Server
 	listener   net.Listener
 	started    time.Time
@@ -41,11 +45,14 @@ var (
 )
 
 // Apply starts the API on listen (host:port), or stops it when listen is empty.
-// Re-applying the same address keeps the running server.
-func Apply(listen string) {
+// Re-applying the same address keeps the running server. The API has no
+// password, as in Xray, so an address other hosts can reach is refused unless
+// allowInsecure is set, and the clients of the inbounds cannot get to it
+// through DIRECT.
+func Apply(listen string, allowInsecure bool) {
 	serverMu.Lock()
 	defer serverMu.Unlock()
-	if current != nil && current.listen == listen {
+	if current != nil && current.listen == listen && current.insecure == allowInsecure {
 		return
 	}
 	if current != nil {
@@ -61,15 +68,25 @@ func Apply(listen string) {
 		log.Errorln("Xray API listen %s: %s", listen, err)
 		return
 	}
+	if addr, ok := listener.Addr().(*net.TCPAddr); !allowInsecure && (!ok || !addr.IP.IsLoopback()) {
+		_ = listener.Close()
+		log.Errorln("Xray API refused: %s is not a loopback address and the API has no password, so anyone who reaches it can read and change the users; "+
+			"listen on 127.0.0.1 or set xray-api.allow-insecure: true to accept this", listen)
+		return
+	}
+	loopback.ProtectControl(controlName, listener.Addr(), true)
 	var protocols http.Protocols
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(true)
 	server := &Server{
 		listen:   listen,
+		insecure: allowInsecure,
 		listener: listener,
 		started:  time.Now(),
 		httpServer: &http.Server{
-			Protocols: &protocols,
+			Protocols:         &protocols,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       2 * time.Minute,
 		},
 	}
 	server.httpServer.Handler = http.HandlerFunc(server.handle)
@@ -83,6 +100,7 @@ func Apply(listen string) {
 }
 
 func (s *Server) close() {
+	loopback.ReleaseControl(controlName)
 	if s.httpServer != nil {
 		_ = s.httpServer.Close()
 	}

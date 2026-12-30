@@ -9,9 +9,13 @@
 | `reality-opts.client-version: "x.y.z"` | Версия клиента в REALITY. По умолчанию 26.11.9 |
 | `reality-opts.mlkem-client-fingerprint` | Отпечаток для рукопожатий с ML-KEM |
 | `fragment-opts` | Нарезка начала TLS-соединения: `packets`, `length`, `delay`, `max-split`. Работает и у `type: direct` |
+| `fragment-opts.packets: sni` | Один разрез посередине имени сайта. `method`: `split`, `disorder`, `oob` или `fake`; `tls-record: true` кладёт части в разные записи TLS; для `fake` ещё `fake-name` и `fake-ttl` |
+| `fragment-auto: true` | Если сервер открыл соединение, но 1,5 с молчит в ответ на ClientHello, тот же ClientHello уходит вторым соединением с другой нарезкой. По умолчанию выключено, с `dialer-proxy` не действует |
+| `desync-auto` (только `type: direct`) | Способ нарезки подбирается сам для каждого сайта и запоминается: `methods` (способ `hello-rec` включается, только если назван здесь), `fallback` (прокси или группа для остальных сайтов), `fake-name` |
+| `tcp-congestion`, `tcp-notsent-lowat` | Настройки TCP у соединений прокси, например `bbr` и `131072`. Первая работает на Linux и Android, вторая ещё на macOS и iOS |
+| `xhttp-opts.sc-max-concurrent-posts` | Сколько запросов отправки `packet-up` ждут ответа одновременно, по умолчанию до 8. При `1` поток по HTTP/1.1 занимает два соединения |
 | `mux.cool` | Xray Mux и XUDP, только для `type: vless` без `flow: xtls-rprx-vision` |
-| `network: xdrive` и `xdrive-opts` | Транспорт xdrive. С Xray-core 26.11.9 проверен только режим `local` |
-| `enable-session-resumption` | Возобновление TLS-сессий QUIC (`hysteria2` и `vless` XHTTP/H3), по умолчанию выключено |
+| `enable-session-resumption` | Возобновление TLS-сессий: QUIC (`hysteria2` и `vless` XHTTP/H3). По умолчанию выключено |
 
 Если у REALITY не задан `support-x25519mlkem768`, ядро само подбирает ML-KEM под каждый сервер.
 
@@ -19,7 +23,9 @@
 
 Vision (`flow: xtls-rprx-vision`) добавляет случайный хвост и к крупным первым пакетам, как Xray-core.
 
-`client-fingerprint: chrome` — это Chrome 155, как у Xray-core с версии 26.11.9. Прежний отпечаток Chrome 133 доступен под именем `chrome133`, новый можно задать и явно: `chrome155`. Также доступны отпечатки `firefox160` и `firefox156` (и Xray-имена `hellofirefox_160` / `hellofirefox_156`) с ключом X25519MLKEM768 и GREASE ECH. Обычный Mihomo этих имён не знает.
+`client-fingerprint: chrome` — это Chrome 155, как у Xray-core с версии 26.11.9. Прежний отпечаток Chrome 133 доступен под именем `chrome133`, новый можно задать и явно: `chrome155`. Также доступны отпечатки `firefox160` и `firefox156` (и Xray-имена `hellofirefox_160` / `hellofirefox_156`) с ключом X25519MLKEM768 и GREASE ECH. `client-fingerprint: firefox` — это Firefox 160, прежний Firefox 148 доступен под именем `firefox148`. Обычный Mihomo этих имён не знает.
+
+Общее число соединений XHTTP по HTTP/2 и HTTP/3 ограничивает обычный ключ Mihomo `reuse-settings: {max-connections: "3"}`. По умолчанию предела нет.
 
 ## Группы, сеть и DNS
 
@@ -66,11 +72,8 @@ Vision (`flow: xtls-rprx-vision`) добавляет случайный хвос
 |---|---|
 | `listeners[].fallback-page` | HTML-страница для чужих запросов, файл до 1 МБ. Только vless через ws, grpc или xhttp и trojan через ws или grpc |
 | `listeners[].proxy-protocol`, `proxy-protocol-trusted` | PROXY protocol за балансировщиком |
-| `listeners[].xdrive-config` | Вход xdrive |
 | `xray-api.listen` | gRPC API, совместимый с Xray |
 | `user-limits` | Список лимитов. В каждой записи обязательны `inbound` и `user`, дальше `max-conns`, `max-ips`, `up-bps`, `down-bps`, `quota`, `expire-at` |
-
-Пакетная отправка в relay (чтение наперёд и одна запись `writev` на пачку) включается только тегом сборки `with_relay_batch`. Она ускоряет relay, когда он упирается в процессор (несколько Гбит/с, нагруженный сервер); на клиенте до 1 Гбит/с скорость та же, а памяти и процессора уходит больше. Выпуски собраны без этого тега.
 | `metrics.enable`, `metrics.per-user` | `/metrics` в формате Prometheus |
 | `health-without-auth` | `/healthz` и `/readyz` без авторизации |
 | `external-controller-allow-insecure` | Контроллер на сетевом адресе без `secret` |

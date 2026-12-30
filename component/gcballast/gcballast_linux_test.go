@@ -1,4 +1,4 @@
-//go:build linux && !android
+//go:build linux && amd64 && !android
 
 package gcballast
 

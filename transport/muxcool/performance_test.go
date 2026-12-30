@@ -236,12 +236,16 @@ func (o *benchmarkSessionOwner) writeFrame(frame Frame) error {
 	return nil
 }
 
-func (*benchmarkSessionOwner) removeSession(uint16) {}
+func (*benchmarkSessionOwner) queueEnd(uint16, Option)      {}
+func (*benchmarkSessionOwner) hasOtherSessions(uint16) bool { return false }
+func (*benchmarkSessionOwner) removeSession(uint16)         {}
 
 type benchmarkNoopOwner struct{}
 
-func (benchmarkNoopOwner) writeFrame(Frame) error { return nil }
-func (benchmarkNoopOwner) removeSession(uint16)   {}
+func (benchmarkNoopOwner) writeFrame(Frame) error       { return nil }
+func (benchmarkNoopOwner) queueEnd(uint16, Option)      {}
+func (benchmarkNoopOwner) hasOtherSessions(uint16) bool { return false }
+func (benchmarkNoopOwner) removeSession(uint16)         {}
 
 func BenchmarkPacketSessionLifecycle(b *testing.B) {
 	owner := benchmarkNoopOwner{}

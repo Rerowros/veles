@@ -10,6 +10,9 @@ func Tags() (tags []string) {
 	if NoFakeTCP {
 		tags = append(tags, "no_fake_tcp")
 	}
+	if NoNaive {
+		tags = append(tags, "no_naive")
+	}
 	if NoTailscale {
 		tags = append(tags, "no_tailscale")
 	}
@@ -21,9 +24,6 @@ func Tags() (tags []string) {
 	}
 	if WithGVisor {
 		tags = append(tags, "with_gvisor")
-	}
-	if WithRelayBatch {
-		tags = append(tags, "with_relay_batch")
 	}
 	return
 }

@@ -39,8 +39,15 @@ func openSingMux(t *testing.T) *smux.Session {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
+	done := make(chan struct{})
+	// Cleanup waits for the handler, which returns once the session is
+	// closed, so it does not read the limits after the test restored them.
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-done
+	})
 	go func() {
+		defer close(done)
 		c, err := ln.Accept()
 		if err != nil {
 			return

@@ -26,13 +26,11 @@
     <g transform="translate(0 200)"><rect class="chip" width="42" height="24" rx="4"/><text class="id" x="21" y="17">P19</text><text class="i" x="54" y="18">Нарезка ClientHello</text></g>
   </g>
 
-  <text class="g" x="430" y="100">Транспорт и скорость</text><text class="c" x="430" y="124">5 улучшений</text>
+  <text class="g" x="430" y="100">Транспорт и скорость</text><text class="c" x="430" y="124">3 улучшения</text>
   <g transform="translate(430 142)">
     <rect class="chip" width="42" height="24" rx="4"/><text class="id" x="21" y="17">P5</text><text class="i" x="54" y="18">XHTTP: отправка параллельно</text>
     <g transform="translate(0 40)"><rect class="chip" width="42" height="24" rx="4"/><text class="id" x="21" y="17">P8</text><text class="i" x="54" y="18">XHTTP: скорость не ждёт ответов</text></g>
-    <g transform="translate(0 80)"><rect class="chip" width="42" height="24" rx="4"/><text class="id" x="21" y="17">P9</text><text class="i" x="54" y="18">Транспорт xdrive через облако</text></g>
-    <g transform="translate(0 120)"><rect class="chip" width="42" height="24" rx="4"/><text class="id" x="21" y="17">P12</text><text class="i" x="54" y="18">Запись пачками через writev</text></g>
-    <g transform="translate(0 160)"><rect class="chip" width="42" height="24" rx="4"/><text class="id" x="21" y="17">P15</text><text class="i" x="54" y="18">Xray Mux: mux.cool и XUDP</text></g>
+    <g transform="translate(0 80)"><rect class="chip" width="42" height="24" rx="4"/><text class="id" x="21" y="17">P15</text><text class="i" x="54" y="18">Xray Mux: mux.cool и XUDP</text></g>
   </g>
 
   <text class="g" x="820" y="100">Серверная часть</text><text class="c" x="820" y="124">7 улучшений</text>

@@ -55,7 +55,7 @@ func TestVelesH2TransportColdStartMaxConnsPerHost(t *testing.T) {
 			return conn, nil
 		}
 
-		tr := NewTransport(dialRaw, wrapTLS, nil, []string{"h2"}, 0)
+		tr := NewTransport(dialRaw, wrapTLS, nil, []string{"h2"}, 0, 0)
 		t.Cleanup(func() {
 			if closer, ok := tr.(io.Closer); ok {
 				_ = closer.Close()
@@ -117,7 +117,7 @@ func TestVelesH2TransportColdStartMaxConnsPerHost(t *testing.T) {
 		}
 
 		makeTransport := func() http.RoundTripper {
-			return NewTransport(dialRaw, wrapTLS, nil, []string{"h2"}, 0)
+			return NewTransport(dialRaw, wrapTLS, nil, []string{"h2"}, 0, 0)
 		}
 
 		manager, err := NewReuseManager(&ReuseConfig{
@@ -186,7 +186,7 @@ func TestVelesH2TransportColdStartMaxConnsPerHost(t *testing.T) {
 		}
 
 		// http/1.1 branch
-		tr := NewTransport(dialRaw, wrapTLS, nil, []string{"http/1.1"}, 0)
+		tr := NewTransport(dialRaw, wrapTLS, nil, []string{"http/1.1"}, 0, 0)
 		t.Cleanup(func() {
 			if closer, ok := tr.(io.Closer); ok {
 				_ = closer.Close()

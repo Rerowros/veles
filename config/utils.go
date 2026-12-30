@@ -10,6 +10,7 @@ import (
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	"github.com/metacubex/mihomo/common/structure"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
 )
 
 // Check if ProxyGroups form DAG(Directed Acyclic Graph), and sort all ProxyGroups by dependency order.
@@ -183,6 +184,61 @@ func validateDialerProxies(proxies map[string]C.Proxy) error {
 	}
 
 	return nil
+}
+
+// warnDialerLoops names the proxies whose dialer-proxy leads back to them through a group. The
+// config is fine as long as the group selects something else, so this is no error: a dial that
+// does go round is refused by proxydialer.
+func warnDialerLoops(proxies map[string]C.Proxy) (loops []string) {
+	reached := make(map[string]map[string]bool) // dialer-proxy -> everything a dial through it may use
+	for name, proxy := range proxies {
+		dialer := proxy.ProxyInfo().DialerProxy
+		if dialer == "" {
+			continue
+		}
+		seen := reached[dialer]
+		if seen == nil {
+			seen = make(map[string]bool)
+			reached[dialer] = seen
+			for queue := []string{dialer}; len(queue) > 0; queue = queue[1:] {
+				current := queue[0]
+				proxy, exist := proxies[current]
+				if !exist || seen[current] {
+					continue
+				}
+				seen[current] = true
+				if next := proxy.ProxyInfo().DialerProxy; next != "" {
+					queue = append(queue, next)
+				}
+				if group, ok := proxy.Adapter().(outboundgroup.ProxyGroup); ok {
+					for _, member := range group.Proxies() {
+						queue = append(queue, member.Name())
+					}
+				}
+			}
+		}
+		if seen[name] {
+			log.Warnln("proxy [%s] dialer-proxy [%s] leads back to it through a group: it works only while the group uses another proxy", name, dialer)
+			loops = append(loops, name)
+		}
+	}
+	return loops
+}
+
+// warnDesyncFallbacks names the desync-auto blocks whose fallback leads nowhere (P68). They
+// still work, without a fallback.
+func warnDesyncFallbacks(proxies map[string]C.Proxy) (missing []string) {
+	for name, proxy := range proxies {
+		fallback := proxy.ProxyInfo().DesyncFallback
+		if fallback == "" {
+			continue
+		}
+		if _, exist := proxies[fallback]; !exist || fallback == name {
+			log.Warnln("proxy [%s] desync-auto fallback [%s] not found", name, fallback)
+			missing = append(missing, name)
+		}
+	}
+	return missing
 }
 
 func verifyIP6() bool {

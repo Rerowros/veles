@@ -25,7 +25,7 @@ func TestVelesGetClientFingerprintDefaults(t *testing.T) {
 			t.Fatalf("GetClientFingerprint(%q) = %v; want Go crypto/tls", name, fingerprint)
 		}
 	}
-	if fingerprint, ok := GetClientFingerprint("Firefox"); !ok || fingerprint != utls.HelloFirefox_Auto {
+	if fingerprint, ok := GetClientFingerprint("Firefox"); !ok || fingerprint != HelloFirefoxAuto {
 		t.Fatalf("GetClientFingerprint(Firefox) = %v, %v; want firefox", fingerprint, ok)
 	}
 	// ShadowTLS, JLS and TLSMirror keep the old rules.

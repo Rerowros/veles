@@ -70,4 +70,16 @@ func (c *systemClient) getDnsClients() ([]dnsClient, error) {
 	return nil, err
 }
 
-func (c *systemClient) ResetConnection() {}
+// ResetConnection drops the servers of the previous network: the list is read
+// again on the next query instead of up to SystemDnsFlushTime later.
+func (c *systemClient) ResetConnection() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastFlush = time.Time{}
+	for _, sdc := range c.dnsClients {
+		sdc.ResetConnection()
+	}
+	for _, client := range c.defaultNS {
+		client.ResetConnection()
+	}
+}

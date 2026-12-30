@@ -105,6 +105,9 @@ func (l *rateLimiter) wait(n int) {
 
 type limitState struct {
 	limit UserLimit
+	// api is set for a policy that came from the controller API; a config reload keeps it.
+	// Guarded by LimitManager.mu.
+	api   bool
 	mu    sync.Mutex
 	conns int
 	used  int64
@@ -275,13 +278,31 @@ func publishLimit(key UserKey, reason, action string, suppressed int64, remote s
 	})
 }
 
-// Replace sets the whole policy table. Usage of users that keep a policy is
-// preserved.
+// Replace sets the whole policy table from the controller API. Usage of users
+// that keep a policy is preserved.
 func (m *LimitManager) Replace(limits []UserLimit) {
+	m.replace(limits, true)
+}
+
+// ReplaceConfig sets the policies of the config file (user-limits). Policies
+// set through the controller API stay, so a reload does not lift the quota or
+// the expiry a panel has set; for a user listed in the file the file wins.
+func (m *LimitManager) ReplaceConfig(limits []UserLimit) {
+	m.replace(limits, false)
+}
+
+func (m *LimitManager) replace(limits []UserLimit, api bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	old := m.table.Load()
 	table := make(map[UserKey]*limitState, len(limits))
+	if !api {
+		for key, state := range *old {
+			if state.api {
+				table[key] = state
+			}
+		}
+	}
 	for _, limit := range limits {
 		key := UserKey{Inbound: limit.Inbound, User: limit.User}
 		if key.User == "" {
@@ -289,10 +310,13 @@ func (m *LimitManager) Replace(limits []UserLimit) {
 		}
 		if previous := (*old)[key]; previous != nil {
 			previous.setLimit(limit)
+			previous.api = api
 			table[key] = previous
 			continue
 		}
-		table[key] = newLimitState(limit)
+		state := newLimitState(limit)
+		state.api = api
+		table[key] = state
 	}
 	m.table.Store(&table)
 	for key, state := range *old {
@@ -302,7 +326,7 @@ func (m *LimitManager) Replace(limits []UserLimit) {
 	}
 }
 
-// Add or update one policy, keeping its usage.
+// Set adds or updates one policy from the controller API, keeping its usage.
 func (m *LimitManager) Set(limit UserLimit) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -312,11 +336,14 @@ func (m *LimitManager) Set(limit UserLimit) {
 	for k, v := range *old {
 		table[k] = v
 	}
-	if previous := table[key]; previous != nil {
-		previous.setLimit(limit)
+	state := table[key]
+	if state != nil {
+		state.setLimit(limit)
 	} else {
-		table[key] = newLimitState(limit)
+		state = newLimitState(limit)
+		table[key] = state
 	}
+	state.api = true
 	m.table.Store(&table)
 }
 

@@ -11,6 +11,7 @@ import (
 	"github.com/metacubex/mihomo/common/callback"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/dialreport"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 )
@@ -22,6 +23,7 @@ type Fallback struct {
 	disableUDP     bool
 	testUrl        string
 	selected       atomic.TypedValue[string]
+	worked         atomic.TypedValue[string] // member of the last dial that got through
 	expectedStatus string
 	testState      string
 	minBytes       int64
@@ -35,18 +37,24 @@ func (f *Fallback) Now() string {
 
 // DialContext implements C.ProxyAdapter
 func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	proxy := f.findAliveProxy(true)
-	c, err := proxy.DialContext(ctx, metadata)
+	c, proxy, report, err := f.dialMember(ctx, metadata, memberPicker{
+		now:  func() C.Proxy { return f.findAliveProxy(true) },
+		next: f.nextAlive,
+	})
 	if err == nil {
 		c.AppendToChains(f)
-	} else {
+		report.WhenProven(func() { f.dialedThrough(proxy) })
+		if !N.NeedHandshake(c) { // TUIC and mux.cool: no first write to wait for
+			report.WhenProven(f.onDialSuccess)
+		}
+	} else if !callerGone(ctx) {
 		f.onDialFailed(proxy.Type(), err, f.healthCheck)
 	}
 
 	if N.NeedHandshake(c) {
 		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
 			if err == nil {
-				f.onDialSuccess()
+				report.WhenProven(f.onDialSuccess)
 			} else {
 				f.onDialFailed(proxy.Type(), err, f.healthCheck)
 			}
@@ -59,9 +67,13 @@ func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Con
 // ListenPacketContext implements C.ProxyAdapter
 func (f *Fallback) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
 	proxy := f.findAliveProxy(true)
-	pc, err := proxy.ListenPacketContext(ctx, metadata)
+	dialCtx, report := dialreport.With(ctx)
+	pc, err := proxy.ListenPacketContext(dialCtx, metadata)
 	if err == nil {
 		pc.AppendToChains(f)
+		report.WhenProven(func() { f.dialedThrough(proxy) })
+	} else if !callerGone(ctx) && serverPacketFailure(err) {
+		f.onDialFailed(proxy.Type(), err, f.healthCheck)
 	}
 
 	return pc, err
@@ -120,8 +132,7 @@ func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
 				if proxy.AliveForTestUrl(f.testState) {
 					return proxy
 				}
-				f.selected.CompareAndSwap(selected, "")
-				break
+				break // like url-test: the pin holds, the group returns to it when it is back
 			}
 		}
 	}
@@ -131,7 +142,49 @@ func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
 		}
 	}
 
+	// Nobody is alive, most likely there is no network. The first member is no better than
+	// the others then, stay where it worked.
+	for _, name := range []string{selected, f.worked.Load()} {
+		for _, proxy := range proxies {
+			if name != "" && proxy.Name() == name {
+				return proxy
+			}
+		}
+	}
 	return proxies[0]
+}
+
+func (f *Fallback) dialedThrough(member C.Proxy) {
+	if f.worked.Load() != member.Name() {
+		f.worked.Store(member.Name())
+	}
+	f.dialed(member, func() []C.Proxy { return f.deadBefore(member) }, f.healthCheck, nil)
+}
+
+// deadBefore returns the dead members the group would use instead of the given one.
+func (f *Fallback) deadBefore(member C.Proxy) (dead []C.Proxy) {
+	selected := f.selected.Load()
+	if member.Name() == selected {
+		return nil
+	}
+	before := true
+	for _, proxy := range f.GetProxies(false) {
+		if proxy.Name() == member.Name() {
+			before = false
+		} else if (before || proxy.Name() == selected) && !proxy.AliveForTestUrl(f.testState) {
+			dead = append(dead, proxy)
+		}
+	}
+	return dead
+}
+
+func (f *Fallback) nextAlive(without ...string) C.Proxy {
+	for _, proxy := range f.GetProxies(false) {
+		if !named(proxy, without) && proxy.AliveForTestUrl(f.testState) {
+			return proxy
+		}
+	}
+	return nil
 }
 
 func (f *Fallback) Set(name string) error {

@@ -39,14 +39,21 @@ func (t echoTunnel) HandleTCPConn(conn net.Conn, metadata *C.Metadata) {
 func (t echoTunnel) HandleUDPPacket(packet C.UDPPacket, metadata *C.Metadata) {}
 func (t echoTunnel) NatTable() C.NatTable                                     { return nil }
 
+// serveHTTPOnce serves one TCP connection. Cleanup waits for the server
+// goroutine, so it does not read HandshakeTimeout after the test restored it.
 func serveHTTPOnce(t *testing.T, tunnel C.Tunnel) net.Conn {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-done
+	})
 	go func() {
+		defer close(done)
 		c, err := ln.Accept()
 		if err != nil {
 			return

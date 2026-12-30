@@ -4,9 +4,17 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 )
 
 var ErrQueueTooLarge = errors.New("packet queue is too large")
+
+// uploadQueueStallTimeout bounds how long a full queue waits for the missing
+// next seq. Pushers of other seqs wait while the queue is full, so without a
+// bound a lost seq would hold the stream forever; after it the reader fails
+// with ErrQueueTooLarge, as Xray does when its reassembly buffer overflows.
+// It is a var so tests can lower it.
+var uploadQueueStallTimeout = 15 * time.Second
 
 type Packet struct {
 	Seq     uint64
@@ -24,6 +32,8 @@ type UploadQueue struct {
 	closed     bool
 	maxPackets int
 	reader     io.ReadCloser
+	// stalledSince is when the queue became full without the next seq.
+	stalledSince time.Time
 }
 
 func NewUploadQueue(maxPackets int) *UploadQueue {
@@ -77,6 +87,12 @@ func (q *UploadQueue) Push(p Packet) error {
 }
 
 func (q *UploadQueue) Read(b []byte) (int, error) {
+	var stallTimer *time.Timer
+	defer func() {
+		if stallTimer != nil {
+			stallTimer.Stop()
+		}
+	}()
 	q.mu.Lock()
 
 	for {
@@ -91,6 +107,14 @@ func (q *UploadQueue) Read(b []byte) (int, error) {
 			delete(q.packets, q.nextSeq)
 			q.nextSeq++
 			q.buf = payload
+			// An empty payload keeps the loop going: restart the stall clock
+			// together with its timer, or a timer armed for the old stall
+			// fires early and no new one is scheduled.
+			q.stalledSince = time.Time{}
+			if stallTimer != nil {
+				stallTimer.Stop()
+				stallTimer = nil
+			}
 			q.condPopped.Broadcast()
 			continue
 		}
@@ -105,11 +129,31 @@ func (q *UploadQueue) Read(b []byte) (int, error) {
 			return 0, io.EOF
 		}
 
-		if len(q.packets) > q.maxPackets {
-			q.mu.Unlock()
-			// the "reassembly buffer" is too large, and we want to constrain memory usage somehow.
-			// let's tear down the connection and hope the application retries.
-			return 0, ErrQueueTooLarge
+		// Same condition as in Push: the queue is full, other pushers wait and
+		// only the missing next seq can make progress.
+		if len(q.packets) > 0 && len(q.packets) >= q.maxPackets {
+			now := time.Now()
+			if q.stalledSince.IsZero() {
+				q.stalledSince = now
+			}
+			if waited := now.Sub(q.stalledSince); waited >= uploadQueueStallTimeout {
+				q.mu.Unlock()
+				// the "reassembly buffer" is too large, and we want to constrain memory usage somehow.
+				// let's tear down the connection and hope the application retries.
+				return 0, ErrQueueTooLarge
+			} else if stallTimer == nil {
+				stallTimer = time.AfterFunc(uploadQueueStallTimeout-waited, func() {
+					q.mu.Lock()
+					q.condPushed.Broadcast()
+					q.mu.Unlock()
+				})
+			}
+		} else {
+			q.stalledSince = time.Time{}
+			if stallTimer != nil {
+				stallTimer.Stop()
+				stallTimer = nil
+			}
 		}
 
 		q.condPushed.Wait()

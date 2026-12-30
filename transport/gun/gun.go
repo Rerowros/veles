@@ -12,6 +12,7 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,10 +20,13 @@ import (
 
 	"github.com/metacubex/mihomo/common/buf"
 	"github.com/metacubex/mihomo/common/httputils"
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/pool"
+	"github.com/metacubex/mihomo/component/netchange"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/vmess"
+	"github.com/metacubex/mihomo/transport/xhttp"
 
 	"github.com/metacubex/http"
 )
@@ -57,9 +61,11 @@ type Conn struct {
 	closeMutex sync.Mutex
 	closed     bool
 	onClose    func()
+	cancel     context.CancelFunc // of the request (P77)
 
 	// deadlines
-	deadline *time.Timer
+	readDeadline  N.OpDeadline
+	writeDeadline N.OpDeadline
 }
 
 type Config struct {
@@ -72,6 +78,7 @@ type Config struct {
 func (g *Conn) initReader() {
 	reader, err := g.initFn(&g.NetAddr)
 	if err != nil {
+		g.release()
 		g.initErr = err
 		if closer, ok := g.writer.(io.Closer); ok {
 			closer.Close()
@@ -83,6 +90,7 @@ func (g *Conn) initReader() {
 	defer g.closeMutex.Unlock()
 	if g.closed { // if g.Close() be called between g.initFn(), direct close the initFn returned reader
 		_ = reader.Close()
+		g.release()
 		g.initErr = net.ErrClosed
 		return
 	}
@@ -96,10 +104,13 @@ func (g *Conn) Init() error {
 }
 
 func (g *Conn) Read(b []byte) (n int, err error) {
-	if err = g.Init(); err != nil {
-		return
+	if !g.readDeadline.Begin() {
+		return 0, os.ErrDeadlineExceeded
 	}
-	return g.read(b)
+	if err = g.Init(); err == nil {
+		n, err = g.read(b)
+	}
+	return n, g.readDeadline.End(err)
 }
 
 func (g *Conn) read(b []byte) (n int, err error) {
@@ -139,6 +150,10 @@ func (g *Conn) read(b []byte) (n int, err error) {
 }
 
 func (g *Conn) Write(b []byte) (n int, err error) {
+	if !g.writeDeadline.Begin() {
+		return 0, os.ErrDeadlineExceeded
+	}
+	defer func() { err = g.writeDeadline.End(err) }()
 	dataLen := len(b)
 	varLen := UVarintLen(uint64(dataLen))
 	buf := pool.Get(5 + 1 + varLen + dataLen)
@@ -164,8 +179,12 @@ func (g *Conn) Write(b []byte) (n int, err error) {
 	return len(b), err
 }
 
-func (g *Conn) WriteBuffer(buffer *buf.Buffer) error {
+func (g *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 	defer buffer.Release()
+	if !g.writeDeadline.Begin() {
+		return os.ErrDeadlineExceeded
+	}
+	defer func() { err = g.writeDeadline.End(err) }()
 	dataLen := buffer.Len()
 	varLen := UVarintLen(uint64(dataLen))
 	header := buffer.ExtendHeader(6 + varLen)
@@ -174,7 +193,7 @@ func (g *Conn) WriteBuffer(buffer *buf.Buffer) error {
 	binary.BigEndian.PutUint32(header[1:5], uint32(1+varLen+dataLen))
 	header[5] = 0x0A
 	binary.PutUvarint(header[6:], uint64(dataLen))
-	_, err := g.writer.Write(buffer.Bytes())
+	_, err = g.writer.Write(buffer.Bytes())
 
 	if err == io.ErrClosedPipe {
 		if initErr := g.Init(); initErr != nil {
@@ -200,6 +219,8 @@ func (g *Conn) Close() error {
 		return nil
 	}
 	g.closed = true
+	g.readDeadline.Stop()
+	g.writeDeadline.Stop()
 
 	var errorArr []error
 
@@ -213,6 +234,7 @@ func (g *Conn) Close() error {
 		if err := reader.Close(); err != nil {
 			errorArr = append(errorArr, err)
 		}
+		g.release()
 	}
 
 	if closer := g.closer; closer != nil {
@@ -228,27 +250,36 @@ func (g *Conn) Close() error {
 	return errors.Join(errorArr...)
 }
 
-func (g *Conn) SetReadDeadline(t time.Time) error  { return g.SetDeadline(t) }
-func (g *Conn) SetWriteDeadline(t time.Time) error { return g.SetDeadline(t) }
+func (g *Conn) release() {
+	if g.cancel != nil {
+		g.cancel()
+	}
+}
 
-func (g *Conn) SetDeadline(t time.Time) error {
-	if t.IsZero() {
-		if g.deadline != nil {
-			g.deadline.Stop()
-			g.deadline = nil
-		}
-		return nil
-	}
-	d := time.Until(t)
-	if g.deadline != nil {
-		g.deadline.Reset(d)
-		return nil
-	}
-	g.deadline = time.AfterFunc(d, func() {
-		g.Close()
-	})
+// Abort gives up a stream whose server is silent (P77). Close alone lets what was sent go
+// out, so a Read waits for the answer of the server even after it.
+func (g *Conn) Abort() {
+	g.release()
+	_ = g.Close()
+}
+
+func (g *Conn) SetReadDeadline(t time.Time) error {
+	g.readDeadline.Set(t, g.abort)
 	return nil
 }
+
+func (g *Conn) SetWriteDeadline(t time.Time) error {
+	g.writeDeadline.Set(t, g.abort)
+	return nil
+}
+
+func (g *Conn) SetDeadline(t time.Time) error {
+	g.readDeadline.Set(t, g.abort)
+	g.writeDeadline.Set(t, g.abort)
+	return nil
+}
+
+func (g *Conn) abort() { _ = g.Close() }
 
 type Transport struct {
 	transport *http.Transport
@@ -257,6 +288,17 @@ type Transport struct {
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 	count     atomic.Int64
+
+	network uint32      // netchange.Epoch when it was made (P106)
+	retired atomic.Bool // no new streams: closed with the last one
+}
+
+// retire leaves the streams it has alone: the network may be the same after all.
+func (t *Transport) retire() {
+	t.retired.Store(true)
+	if t.count.Load() == 0 {
+		_ = t.Close()
+	}
 }
 
 func (t *Transport) Close() error {
@@ -303,25 +345,30 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 	// see: https://github.com/golang/go/issues/79293#issuecomment-4426393534
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
+	// P88: net/http returns credit after every read, a TLS record of 43
+	// bytes each time. A browser returns it in batches.
+	window, tune := xhttp.TunedH2()
 	transport := &http.Transport{
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			wrapped, err := dialFunc(ctx, network, addr)
 			if err != nil {
 				return nil, err
 			}
-			return wrapped, nil
+			return tune(wrapped), nil
 		},
 		Protocols:          protocols,
 		DisableCompression: true,
 		HTTP2: &http.HTTP2Config{
-			SendPingTimeout: time.Duration(gunCfg.PingInterval) * time.Second, // If zero, no health check is performed,
-			PingTimeout:     0,
+			MaxReceiveBufferPerStream: window,
+			SendPingTimeout:           time.Duration(gunCfg.PingInterval) * time.Second, // If zero, no health check is performed,
+			PingTimeout:               0,
 		},
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	wrap := &Transport{
 		transport: transport,
+		network:   netchange.Epoch(),
 		cfg:       gunCfg,
 		ctx:       ctx,
 		cancel:    cancel,
@@ -343,7 +390,7 @@ func (t *Transport) Dial() (net.Conn, error) {
 	}
 	path := ServiceNameToPath(serviceName)
 
-	reader, writer := io.Pipe()
+	reader, writer := httputils.NewUploadPipe()
 
 	header := defaultHeader.Clone()
 	if t.cfg.UserAgent != "" {
@@ -365,7 +412,8 @@ func (t *Transport) Dial() (net.Conn, error) {
 		ProtoMinor: 0,
 		Header:     header,
 	}
-	request = request.WithContext(t.ctx)
+	requestCtx, cancel := context.WithCancel(t.ctx)
+	request = request.WithContext(requestCtx)
 	initStarted := make(chan struct{})
 
 	conn := &Conn{
@@ -379,10 +427,15 @@ func (t *Transport) Dial() (net.Conn, error) {
 			return response.Body, nil
 		},
 		writer: writer,
+		cancel: cancel,
 	}
 
 	t.count.Add(1)
-	conn.onClose = func() { t.count.Add(-1) }
+	conn.onClose = func() {
+		if t.count.Add(-1) == 0 && t.retired.Load() {
+			_ = t.Close()
+		}
+	}
 
 	go conn.Init()
 
@@ -415,7 +468,9 @@ func NewClient(maker func() *Transport, maxConnections, minStreams, maxStreams i
 }
 
 func (c *Client) Dial() (net.Conn, error) {
-	return c.getTransport().Dial()
+	c.mutex.Lock() // up to the count of the stream, so that nobody closes the transport under it
+	defer c.mutex.Unlock()
+	return c.getTransportLocked().Dial()
 }
 
 func (c *Client) Close() error {
@@ -431,9 +486,20 @@ func (c *Client) Close() error {
 	return errors.Join(errs...)
 }
 
-func (c *Client) getTransport() *Transport {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
+func (c *Client) getTransportLocked() *Transport {
+	// A connection of the network before the change is dead or about to be (P106).
+	epoch, kept := netchange.Epoch(), c.transports[:0]
+	for _, t := range c.transports {
+		if t.network == epoch {
+			kept = append(kept, t)
+		} else {
+			t.retire()
+		}
+	}
+	for i := len(kept); i < len(c.transports); i++ {
+		c.transports[i] = nil
+	}
+	c.transports = kept
 	var transport *Transport
 	for _, t := range c.transports {
 		if transport == nil || t.count.Load() < transport.count.Load() {

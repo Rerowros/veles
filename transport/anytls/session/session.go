@@ -46,6 +46,7 @@ type Session struct {
 	// pool
 	seq       uint64
 	idleSince time.Time
+	network   uint32 // netchange.Epoch when it was dialed (P106)
 	padding   *atomic.Pointer[padding.PaddingFactory]
 
 	peerVersion byte

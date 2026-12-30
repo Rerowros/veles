@@ -17,7 +17,7 @@ func TestQUICWindowCeiling(t *testing.T) {
 		{
 			name: "zero (hysteria2 fills defaults later) gets the ceiling",
 			in:   quic.Config{},
-			want: quic.Config{InitialStreamReceiveWindow: s / 4, MaxStreamReceiveWindow: s, InitialConnectionReceiveWindow: c / 4, MaxConnectionReceiveWindow: c},
+			want: quic.Config{InitialStreamReceiveWindow: s / 4, MaxStreamReceiveWindow: s, InitialConnectionReceiveWindow: c, MaxConnectionReceiveWindow: c},
 		},
 		{
 			name: "hysteria defaults (15 / 64 MB) are lowered",
@@ -46,5 +46,24 @@ func TestQUICWindowCeiling(t *testing.T) {
 				got.InitialStreamReceiveWindow, got.MaxStreamReceiveWindow, got.InitialConnectionReceiveWindow, got.MaxConnectionReceiveWindow,
 				tc.want.InitialStreamReceiveWindow, tc.want.MaxStreamReceiveWindow, tc.want.InitialConnectionReceiveWindow, tc.want.MaxConnectionReceiveWindow)
 		}
+	}
+}
+
+// recv-window-conn (the window of a stream) alone used to be replaced by the default.
+func TestHysteriaKeepsEachWindow(t *testing.T) {
+	stream := func(o HysteriaOption) uint64 { return hysteriaQUICConfig(o).MaxStreamReceiveWindow }
+	conn := func(o HysteriaOption) uint64 { return hysteriaQUICConfig(o).MaxConnectionReceiveWindow }
+	const own = 1 << 20 // below every default and ceiling
+	if got := stream(HysteriaOption{ReceiveWindowConn: own}); got != own {
+		t.Errorf("recv-window-conn alone: stream window %d, want %d", got, own)
+	}
+	if got, want := conn(HysteriaOption{ReceiveWindowConn: own}), conn(HysteriaOption{}); got != want {
+		t.Errorf("recv-window-conn alone: connection window %d, want the default %d", got, want)
+	}
+	if got := conn(HysteriaOption{ReceiveWindow: own}); got != own {
+		t.Errorf("recv-window alone: connection window %d, want %d", got, own)
+	}
+	if got, want := stream(HysteriaOption{ReceiveWindow: own}), stream(HysteriaOption{}); got != want {
+		t.Errorf("recv-window alone: stream window %d, want the default %d", got, want)
 	}
 }

@@ -21,10 +21,13 @@ const (
 	testPassword = "shadowsocks-test-password"
 )
 
-func shortHandshakeTimeout(t *testing.T, d time.Duration) {
-	old := authStore.HandshakeTimeout
-	authStore.HandshakeTimeout = d
-	t.Cleanup(func() { authStore.HandshakeTimeout = old })
+const testHandshakeTimeout = 200 * time.Millisecond
+
+// The listener does not tell when its connections are over, so the timeout is set once
+// for the whole package: restoring it after a test would race with them.
+func TestMain(m *testing.M) {
+	authStore.HandshakeTimeout = testHandshakeTimeout
+	os.Exit(m.Run())
 }
 
 // echoTunnel idles, then echoes five bytes of every TCP conn it is handed.
@@ -80,13 +83,11 @@ func expectClosedWithin(t *testing.T, client net.Conn, limit time.Duration) {
 }
 
 func TestEmbeddedShadowsocksHandshakeTimeoutSilentClient(t *testing.T) {
-	shortHandshakeTimeout(t, 200*time.Millisecond)
 	client := dialTestListener(t, echoTunnel{})
 	expectClosedWithin(t, client, 3*time.Second)
 }
 
 func TestEmbeddedShadowsocksHandshakeTimeoutPartialSalt(t *testing.T) {
-	shortHandshakeTimeout(t, 300*time.Millisecond)
 	client := dialTestListener(t, echoTunnel{})
 	// half a salt, then nothing
 	if _, err := client.Write(make([]byte, 8)); err != nil {
@@ -96,8 +97,7 @@ func TestEmbeddedShadowsocksHandshakeTimeoutPartialSalt(t *testing.T) {
 }
 
 func TestEmbeddedShadowsocksHandshakeDeadlineClearedAfterAuth(t *testing.T) {
-	timeout := 200 * time.Millisecond
-	shortHandshakeTimeout(t, timeout)
+	const timeout = testHandshakeTimeout
 	raw := dialTestListener(t, echoTunnel{idle: 4 * timeout})
 	cipher, err := core.PickCipher(testCipher, nil, testPassword)
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/loopback"
 	"github.com/metacubex/mihomo/log"
 
 	"github.com/metacubex/chi/render"
@@ -79,6 +80,14 @@ func (c *Config) checkTLS() error {
 		return nil
 	}
 	return c.insecureError("external-controller-tls", c.TLSAddr)
+}
+
+// protect keeps the clients of the inbounds away from a controller without a
+// secret: it trusts this host, and DIRECT dials from this host.
+func (c *Config) protect(name string, addr net.Addr) {
+	if c.Secret == "" && !c.AllowInsecure {
+		loopback.ProtectControl(name, addr, false)
+	}
 }
 
 // Validate reports the listeners that ReCreateServer would refuse to start.

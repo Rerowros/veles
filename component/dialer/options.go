@@ -41,6 +41,13 @@ type option struct {
 	mpTcp         bool
 	resolver      resolver.Resolver
 	netDialer     NetDialer
+
+	tcpCongestion   string
+	tcpNotsentLowat int
+
+	ttl int // P67
+
+	guard *func(netip.AddrPort) error // P95; a pointer keeps option comparable
 }
 
 type Option func(opt *option)
@@ -106,6 +113,32 @@ func WithTFO(tfo bool) Option {
 func WithMPTCP(mpTcp bool) Option {
 	return func(opt *option) {
 		opt.mpTcp = mpTcp
+	}
+}
+
+// WithTCPCongestion sets the congestion control algorithm of the dialed TCP sockets (Linux and
+// Android); empty keeps the system default.
+func WithTCPCongestion(algorithm string) Option {
+	return func(opt *option) {
+		opt.tcpCongestion = algorithm
+	}
+}
+
+// WithTCPNotsentLowat sets TCP_NOTSENT_LOWAT, in bytes, of the dialed TCP sockets (Linux, Android
+// and Darwin); 0 keeps the system default.
+func WithTCPNotsentLowat(bytes int) Option {
+	return func(opt *option) {
+		opt.tcpNotsentLowat = bytes
+	}
+}
+
+// WithGuard sets a check of every address about to be dialed, after its name is resolved; an error
+// refuses the address.
+func WithGuard(guard func(netip.AddrPort) error) Option {
+	return func(opt *option) {
+		if guard != nil {
+			opt.guard = &guard
+		}
 	}
 }
 
